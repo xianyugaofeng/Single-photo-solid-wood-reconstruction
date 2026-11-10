@@ -1,0 +1,140 @@
+{
+  "name": "H01C",
+  "paper_reference": "Nindel et al. 2023, Sec 3.4/3.5/3.6/4.2, Fig 2/6",
+  "board_placement": {
+    "pith_used": [
+      20536.74609375,
+      400.8125
+    ],
+    "pith_source": "*_color.npz:pith (phase_c Stage2 board placement, Sec 3.4 + phase-coherence refinement)",
+    "pith_detect_stage": [
+      531.2461547851562,
+      52.0625
+    ],
+    "ring_scale_T_px": 53.530128479003906,
+    "T_source": "*_color.npz:ring_w",
+    "T_detect_stage_px": 59.95293426513672,
+    "deform_used": "polished",
+    "deform_source": "*_color.npz:d (Sec 3.6 polished)",
+    "radial_coordinate_mode": "radial",
+    "radial_coordinate_mode_errors": {
+      "radial": 0.0013773366626992356,
+      "linear": 20548.46572023168
+    },
+    "s_grid_from_color_npz": true,
+    "synthetic_perturbation": "none (no noise / rotation / offset applied)",
+    "pith_fit_vs_detect_px": 20008.53953616861,
+    "pith_fit_vs_detect_in_image_diagonals": 38.107615544592235,
+    "pith_fit_vs_detect_note": "the fit's own value is used so the closure check is exact; a large distance to the detection-stage value means phase_c's phase-coherence refinement moved the tree centre far away (a near-tangential board), which is a fit-stage property, not something this script can fix."
+  },
+  "paper_constants": {
+    "mu_t_latewood_per_mm": 16.0,
+    "mu_t_earlywood_per_mm": 6.5,
+    "veneer_thickness_mm": 1.8,
+    "fig2_sigma_t_late": 15.0,
+    "fig2_sigma_t_earlywood": 0.5,
+    "albedo_rgb_used": [
+      0.805,
+      0.578,
+      0.359
+    ],
+    "albedo_provenance": "Fig 2 homogeneous constant; Sec 4.2 uses a heterogeneous, wavelength-dependent albedo from IAD (Pra11) + Elek Eq.4 -- NOT reproduced."
+  },
+  "assumptions": {
+    "mm_per_ring": 2.0,
+    "mm_per_ring_provenance": "external calibration, NOT stated by the paper",
+    "kappa": -1.0,
+    "kappa_provenance": "radial change per pixel of depth; the paper's Sec 3.4 board estimate in this repo does not determine the sign (single photo).",
+    "depth_geometry": "fit: rho = s + d + kappa*depth; extrude: rho = s + d (Fig 6 left).",
+    "albedo_substitution": "Fig 2's homogeneous RGB alpha is used for the per-channel absorption optical depth; Sec 4.2's IAD-derived heterogeneous albedo is not available."
+  },
+  "closure": {
+    "depth0_mean_abs_diff_vs_color_render": 2.636058602856351e-06,
+    "depth0_p99_abs_diff_vs_color_render": 1.617666603124346e-05,
+    "phase_consistency_offset_sign_invariant": 0.9999999918395431,
+    "note": "depth-0 slice uses the same (pith, T, d) as phase_c, so this is a CONSISTENCY check of the assembly, not an independent validation."
+  },
+  "fig6_fit_vs_extrude": {
+    "fit": {
+      "density_fig2_p50": 1499.2618015408516,
+      "tau_p50": 22.12031249999998,
+      "tau_p90": 26.66249999999998,
+      "T_direct_mean": 4.1946173988010085e-09,
+      "T_abs_rgb_mean": [
+        0.013636803729977368,
+        0.000127114407343702,
+        1.9761588646210874e-06
+      ],
+      "T_abs_rgb_p50": [
+        0.013387137280083384,
+        8.829987420387993e-05,
+        6.951624257997416e-07
+      ]
+    },
+    "extrude": {
+      "density_fig2_p50": 2408.855781555176,
+      "tau_p50": 28.79999999999997,
+      "tau_p90": 28.79999999999997,
+      "T_direct_mean": 2.6458376035610906e-06,
+      "T_abs_rgb_mean": [
+        0.03505932488544806,
+        0.0022919413380581817,
+        0.00017650067057045066
+      ],
+      "T_abs_rgb_p50": [
+        0.0036391687092320567,
+        5.269368667635051e-06,
+        9.606748660331166e-09
+      ]
+    }
+  },
+  "side_view": {
+    "latewood_fraction_fit": 0.6136542426215278,
+    "latewood_fraction_extrude": 0.671875,
+    "note": "Fig 6 insets: side-views illustrate the grain; the fit model's latewood shells follow the grain, the extruded model's are perpendicular to it."
+  },
+  "kappa_sign_sensitivity": {
+    "kappa=-1.0": {
+      "tau_p50": 22.12031249999998,
+      "T_direct_mean": 4.1946173988010085e-09
+    },
+    "kappa=+1.0": {
+      "tau_p50": 21.853124999999977,
+      "T_direct_mean": 7.021579571481393e-10
+    }
+  },
+  "geometry": {
+    "ring_width_T_px": 53.530128479003906,
+    "d_abs_p50_px": 4.564731597900391,
+    "d_abs_p99_px": 29.002901363372803,
+    "frac_abs_d_le_T_over_4": 0.8059337868480726,
+    "frac_abs_d_le_T_over_2": 0.9771809523809524,
+    "sec36_convergence_condition": "local phase error < pi/2  <=>  |d| < T/4",
+    "board_axes": {
+      "radial_in_image": [
+        -0.9999985938040895,
+        -0.0016770181405276142
+      ],
+      "grain_in_image": [
+        0.0016770181405276158,
+        -0.9999985938040895
+      ],
+      "across_phase_field": [
+        0.9999245480633332,
+        -0.012284061964142294
+      ],
+      "tangent_phase_field": [
+        -0.012284061964142294,
+        -0.9999245480633332
+      ]
+    },
+    "note": "|d| <= T/2 is only the repo's wrapping bound; the paper's Sec 3.6 convergence condition is the stricter |d| < T/4."
+  },
+  "not_reproduced": [
+    "multiple-scattering volumetric rendering with a spherical light source (paper Fig 6/7) -- only optical thickness tau and direct-beam transmittance exp(-tau) are reported here.",
+    "IAD (Pra11) + Elek Eq.4 heterogeneous, wavelength-dependent single scattering albedo (Sec 4.2).",
+    "BRDF / roughness / displacement (Fig 1, Fig 8).",
+    "Table-3 oblique-cut DISTS / VGG-SWD2 (cut-plane orientation missing).",
+    "shading of the false-colour density volume (Fig 2 shows a rendered volume; here only the accumulated density is shown)."
+  ]
+}

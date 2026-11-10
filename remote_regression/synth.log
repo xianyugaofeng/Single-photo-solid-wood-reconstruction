@@ -1,0 +1,21 @@
+[device] cuda:0 (NVIDIA GeForce RTX 3090)
+== synth self-test (Gate 2a, direct field) ==
+[synth] it=   1 phase_mse=1.76585 (rmse=1.329rad)
+[synth] it= 100 phase_mse=0.00002 (rmse=0.005rad)
+[synth] it= 200 phase_mse=0.00000 (rmse=0.000rad)
+[synth] it= 300 phase_mse=0.00000 (rmse=0.000rad)
+synth-A: final phase rmse=0.0000rad  median shift=+0.00px fold=0.0000 basinJump=0.0000 (init rmse=1.329rad)
+Gate 2a: PASS (rmse=0.0000<0.05, fold=0.0000<0.01, jump=0.0000<0.01)
+[synth-noise] it=   1 phase_mse=2.15299 (rmse=1.467rad)
+[synth-noise] it= 150 phase_mse=0.00000 (rmse=0.000rad)
+[synth-noise] it= 300 phase_mse=0.00000 (rmse=0.000rad)
+synth-B: final rmse=0.0000rad (expect <0.15) fold=0.0125 basinJump=0.0000 (expect ~0)
+[synth-basin] it=   1 phase_mse=6.31655 (rmse=2.513rad)
+[synth-basin] it= 150 phase_mse=0.00000 (rmse=0.000rad)
+[synth-basin] it= 300 phase_mse=0.00000 (rmse=0.000rad)
+basin check: init +0.6 rings -> converged shift=+20.00px (expect ~+20px = one ring: init decides basin, not loss)
+== color self-test (Gate 2b, RGB) ==
+Gate 2b: t*=0.67 (planted 0.65)  luma sep=0.54  per-channel sep=[0.58 0.54 0.41]
+Gate 2b: render shape=(256, 256, 3)  chroma=0.1202 (reference 0.1207, gray would be 0)  mse(RGB)=0.00041
+Gate 2b: d.grad=None  2D-compat=True
+Gate 2b: PASS

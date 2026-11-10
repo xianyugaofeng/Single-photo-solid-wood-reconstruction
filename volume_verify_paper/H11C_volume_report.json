@@ -1,0 +1,94 @@
+{
+  "name": "H11C",
+  "fitted_inputs": {
+    "init_npz": "init_fields/H11C_init.npz",
+    "color_npz": "eval_out/H11C_color.npz",
+    "deform": "init",
+    "ring_width_T_px": 93.13353729248047,
+    "pith": [
+      -679.1608276367188,
+      772.5
+    ],
+    "across": [
+      0.8766600899532078,
+      -0.481110264576878
+    ],
+    "tangent": [
+      -0.481110264576878,
+      -0.8766600899532078
+    ],
+    "c_lut_shape": [
+      12,
+      48
+    ]
+  },
+  "paper_constants": {
+    "mu_earlywood_per_mm": 6.5,
+    "mu_latewood_per_mm": 16.0,
+    "veneer_thickness_mm": 1.8,
+    "single_scattering_albedo_rgb": [
+      0.805,
+      0.578,
+      0.359
+    ]
+  },
+  "validation_assumptions": {
+    "mm_per_ring": 2.0,
+    "mm_per_px": 0.021474541375134458,
+    "layers": 48,
+    "depth_geometry": "radial: r = r0 - depth (cylindrical limit w_c >> T); extrude: r = r0 (surface pattern copied along normal)",
+    "display": "T_rgb = exp(-integral sigma_t*(1-alpha) dz); no gamma, no percentile renormalisation"
+  },
+  "closure": {
+    "depth0_mean_abs_diff_vs_color_render": 2.35877201336909e-07,
+    "depth0_p99_abs_diff_vs_color_render": 1.3879477054612459e-06,
+    "mse_model_vs_photo_d_init": 0.008524910264750102,
+    "mse_model_vs_photo_d_opt": 0.0077520874804825396,
+    "note": "depth-0 slice uses the same (s+d)/T as phase_c, so the diff is a CONSISTENCY check of the assembly, not an independent validation."
+  },
+  "backlit": {
+    "radial": {
+      "tau_p50": 25.237500000000015,
+      "T_rgb_mean": 0.0032383933003198597,
+      "T_rgb_p50": 2.3695509508275234e-05
+    },
+    "extrude": {
+      "tau_p50": 28.800000000000026,
+      "T_rgb_mean": 0.008439117139526435,
+      "T_rgb_p50": 9.098649291370473e-06
+    }
+  },
+  "oblique": {
+    "tilt_deg": 18.0,
+    "mean_abs_diff_vs_front": 0.03042331657073857,
+    "note": "same 3D volume on an unseen plane; no GT registration available"
+  },
+  "geometry": {
+    "ring_width_T_px": 93.13353729248047,
+    "d_init_abs_p50_px": 0.44399675726890564,
+    "d_init_within_half_ring_fraction": 1.0,
+    "veneer_thickness_px": 83.82018356323243,
+    "rings_crossed_per_ray": 0.9000000000000001,
+    "board_axes": {
+      "across": [
+        0.8766600899532078,
+        -0.481110264576878
+      ],
+      "tangent": [
+        -0.481110264576878,
+        -0.8766600899532078
+      ]
+    },
+    "note": "Sec 3.6 requires |d|<=T/2; axes are the Sec 3.4 board estimate."
+  },
+  "regime": {
+    "tau_p50_radial": 25.237500000000015,
+    "optically_thin": false,
+    "note": "paper's mu_t gives tau~20-30 for 1.8mm; a multiple-scattering/path-traced render is required for a quantitative Fig 6/7 prediction."
+  },
+  "not_reproduced": [
+    "full multiple-scattering volumetric render / path tracing (paper uses IAD parameters + spherical light); here only Beer-Lambert absorption transmittance is reported as a qualitative structure map.",
+    "BRDF / roughness / displacement (Fig 1, Fig 8).",
+    "Table-3 oblique-cut DISTS / VGG-SWD2 (cut-plane orientation missing)."
+  ]
+}

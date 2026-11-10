@@ -1,0 +1,115 @@
+{
+  "name": "H01C",
+  "fitted_inputs": {
+    "init_npz": "init_fields/H01C_init.npz",
+    "color_npz": "eval_out/H01C_color.npz",
+    "deform": "init",
+    "ring_width_T_px": 53.530128479003906,
+    "pith": [
+      20536.74609375,
+      400.8125
+    ],
+    "c_lut_shape": [
+      15,
+      48
+    ]
+  },
+  "paper_constants": {
+    "mu_earlywood_per_mm": 6.5,
+    "mu_latewood_per_mm": 16.0,
+    "veneer_thickness_mm": 1.8
+  },
+  "validation_assumptions": {
+    "ring_mm": 2.0,
+    "mm_per_px": 0.03736213711469904,
+    "single_scattering_albedo": 0.85,
+    "shear": 0.0,
+    "geometry": "rho = s(x,y) + depth (radial) vs rho = s(x,y) (extrude)",
+    "display_gamma": 2.2
+  },
+  "closure": {
+    "mse_model_vs_photo_d_init": 0.0009258805074185808,
+    "mse_model_vs_photo_d_opt": 0.0006698309287451139,
+    "max_abs_diff_closure_fullres": 0.004089713096618652,
+    "closure_note": "3D volume at depth 0 uses the same s_grid, T, pith, d and c_lut as phase_c; strict diff should be ~0.",
+    "phase_coherence_d_init": 0.023200800669402895,
+    "phase_coherence_d_opt": 0.16353791293979786,
+    "phase_note": "J_phi here is the RAW npz phase (pre resolve_phase_sign); |mean(exp(i*delta))| is invariant to a global constant offset but NOT to a global sign flip, so a low value is expected and is not a failure of the 3D assembly."
+  },
+  "backlit": {
+    "radial": {
+      "L_out_mean": 1.1431070032913416e-08,
+      "L_out_p50": 5.451642006330322e-09,
+      "tau_p50": 22.00832683916648,
+      "tau_p90": 26.394079968929084
+    },
+    "extrude": {
+      "L_out_mean": 2.7156221007899707e-05,
+      "L_out_p50": 7.916228925260509e-12,
+      "tau_p50": 28.800000000000026,
+      "tau_p90": 28.800000000000026
+    }
+  },
+  "oblique": {
+    "tilt_deg": 18.0,
+    "predicted_ring_spacing_factor": 1.0514622242382672,
+    "note": "same 3D volume, unseen cut; no GT registration available"
+  },
+  "geometry": {
+    "ring_width_T_px": 53.530128479003906,
+    "d_init_abs_p50_px": 3.863359570503235,
+    "d_init_abs_max_px": 4.782194137573242,
+    "d_init_within_half_ring_fraction": 1.0,
+    "radial_monotonic_fraction": 1.0,
+    "shell_normal_dot_grain_axis": 0.0,
+    "shells_extend_along_grain": true,
+    "shell_note": "rho is independent of Z by construction (cylindrical shells about the grain axis); this is a property of the assembled volume, not a fitted quantity.",
+    "depth_rho_gain_px_per_px": 0.9999999999988353,
+    "extrude_rho_gain_px_per_px": 0.0,
+    "veneer_thickness_px": 48.17711563110352,
+    "rings_crossed_per_ray": 0.9,
+    "transmittance_earlywood": 8.293819160757357e-06,
+    "transmittance_latewood": 3.1068402375434455e-13,
+    "earlywood_to_latewood_transmittance_ratio": 26695351.310742695
+  },
+  "ct": {
+    "status": "ok (registration-free statistics only)",
+    "shape": [
+      127,
+      132,
+      131
+    ],
+    "gradient_energy_xyz": [
+      0.0048,
+      0.01717,
+      0.03083
+    ],
+    "dominent_gradient_axis": 2,
+    "autocorr_peak_spacing_voxels": null,
+    "late_like_fraction": 0.248325200675384,
+    "note": "no pixel-level comparison: CT-to-face registration is unreliable"
+  },
+  "sensitivity": {
+    "ring_mm=1.0": {
+      "tau_radial_p50": 22.158219899318873,
+      "tau_extrude_p50": 28.79999999999999,
+      "L_radial_p50": 4.72311303984647e-09,
+      "L_extrude_p50": 7.91622892526078e-12,
+      "volume_changes_image": true
+    },
+    "ring_mm=2.0": {
+      "tau_radial_p50": 22.033692516306363,
+      "tau_extrude_p50": 28.79999999999999,
+      "L_radial_p50": 5.320911747414778e-09,
+      "L_extrude_p50": 7.91622892526078e-12,
+      "volume_changes_image": true
+    },
+    "ring_mm=4.0": {
+      "tau_radial_p50": 23.375496467463826,
+      "tau_extrude_p50": 28.79999999999999,
+      "L_radial_p50": 1.4711471080545704e-09,
+      "L_extrude_p50": 7.91622892526078e-12,
+      "volume_changes_image": true
+    }
+  }
+}

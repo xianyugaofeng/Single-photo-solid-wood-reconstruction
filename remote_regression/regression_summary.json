@@ -1,0 +1,239 @@
+{
+  "all_pass": true,
+  "rows": [
+    {
+      "name": "H03A",
+      "mode": "RGB",
+      "chroma": 0.0852,
+      "dRG": 0.1426,
+      "dGB": 0.0984,
+      "meanRGB": [
+        0.9009,
+        0.7584,
+        0.66
+      ],
+      "refRGB": [
+        0.901,
+        0.7583,
+        0.66
+      ],
+      "keys": {
+        "c_lut_rgb": [
+          17,
+          48,
+          3
+        ],
+        "color_render_rgb": [
+          735,
+          750,
+          3
+        ],
+        "c_lut": [
+          17,
+          48
+        ],
+        "color_render": [
+          735,
+          750
+        ]
+      },
+      "extras": true,
+      "PASS": true
+    },
+    {
+      "name": "H03B",
+      "mode": "RGB",
+      "chroma": 0.0811,
+      "dRG": 0.1411,
+      "dGB": 0.0826,
+      "meanRGB": [
+        0.7896,
+        0.6485,
+        0.5659
+      ],
+      "refRGB": [
+        0.7896,
+        0.6485,
+        0.5659
+      ],
+      "keys": {
+        "c_lut_rgb": [
+          20,
+          48,
+          3
+        ],
+        "color_render_rgb": [
+          735,
+          750,
+          3
+        ],
+        "c_lut": [
+          20,
+          48
+        ],
+        "color_render": [
+          735,
+          750
+        ]
+      },
+      "extras": true,
+      "PASS": true
+    },
+    {
+      "name": "H03C",
+      "mode": "RGB",
+      "chroma": 0.0859,
+      "dRG": 0.1426,
+      "dGB": 0.1016,
+      "meanRGB": [
+        0.9026,
+        0.7601,
+        0.6584
+      ],
+      "refRGB": [
+        0.9026,
+        0.7601,
+        0.6584
+      ],
+      "keys": {
+        "c_lut_rgb": [
+          13,
+          48,
+          3
+        ],
+        "color_render_rgb": [
+          735,
+          750,
+          3
+        ],
+        "c_lut": [
+          13,
+          48
+        ],
+        "color_render": [
+          735,
+          750
+        ]
+      },
+      "extras": true,
+      "PASS": true
+    },
+    {
+      "name": "H03D",
+      "mode": "RGB",
+      "chroma": 0.0765,
+      "dRG": 0.1346,
+      "dGB": 0.0749,
+      "meanRGB": [
+        0.7961,
+        0.6616,
+        0.5866
+      ],
+      "refRGB": [
+        0.7961,
+        0.6616,
+        0.5866
+      ],
+      "keys": {
+        "c_lut_rgb": [
+          24,
+          48,
+          3
+        ],
+        "color_render_rgb": [
+          735,
+          750,
+          3
+        ],
+        "c_lut": [
+          24,
+          48
+        ],
+        "color_render": [
+          735,
+          750
+        ]
+      },
+      "extras": true,
+      "PASS": true
+    },
+    {
+      "name": "H03E",
+      "mode": "RGB",
+      "chroma": 0.0923,
+      "dRG": 0.1544,
+      "dGB": 0.1064,
+      "meanRGB": [
+        0.8972,
+        0.7428,
+        0.6364
+      ],
+      "refRGB": [
+        0.8972,
+        0.7428,
+        0.6364
+      ],
+      "keys": {
+        "c_lut_rgb": [
+          21,
+          48,
+          3
+        ],
+        "color_render_rgb": [
+          735,
+          750,
+          3
+        ],
+        "c_lut": [
+          21,
+          48
+        ],
+        "color_render": [
+          735,
+          750
+        ]
+      },
+      "extras": true,
+      "PASS": true
+    },
+    {
+      "name": "H03F",
+      "mode": "RGB",
+      "chroma": 0.0974,
+      "dRG": 0.1615,
+      "dGB": 0.1152,
+      "meanRGB": [
+        0.9008,
+        0.7393,
+        0.6241
+      ],
+      "refRGB": [
+        0.9009,
+        0.7393,
+        0.6241
+      ],
+      "keys": {
+        "c_lut_rgb": [
+          17,
+          48,
+          3
+        ],
+        "color_render_rgb": [
+          735,
+          750,
+          3
+        ],
+        "c_lut": [
+          17,
+          48
+        ],
+        "color_render": [
+          735,
+          750
+        ]
+      },
+      "extras": true,
+      "PASS": true
+    }
+  ]
+}
