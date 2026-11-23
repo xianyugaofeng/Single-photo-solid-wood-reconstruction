@@ -1,78 +1,72 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-phase_c.py -- C-stage: phase-guided displacement polish (Nindel et al. 2023, Sec 3.6)
-Minimal reproducible loop, GPU via torch. Needs torch + numpy + PIL
-(matplotlib optional, figures skipped if absent).
+phase_c.py -- C 阶段：相位引导的径向位移抛光（Nindel et al. 2023, Sec 3.6）
+最小可复现实现，GPU（torch）。依赖 torch + numpy + PIL；matplotlib 可选，
+不可用时自动跳过展示图（npz 与 PNG 交付不受影响）。
 
-Model (radial-only, cf. paper: m_t unused under single-plane observation):
-    s(x)      = sqrt(h^2 + ((x - p) . n)^2), in px         (Sec 3.4 tangential plane)
-    p         = 树心 z 轴在切平面上的投影 (step 1/2)
-    h         = x-translation, 切平面到树轴最短距离 (step 3)
-    d(x)      = radial displacement field, in px           (optimized)
-    I_phi(x)  = 2*pi*frac((s(x)+d(x))/ring_w)             (model phase, Eq.8-style)
-    E         = mean over valid of wrap(I_phi - J_phi)^2
+一、模型（单平面观测，按论文 Sec 3.5 丢弃切向 m_t，只保留径向分量）
+    s(x)     = sqrt(h^2 + ((x - p) · n)^2)                  [px]   Sec 3.4 切平面径向坐标
+    p        = 树心 z 轴在切平面上的投影（Sec 3.4 板位，来自 init npz）
+    h        = x-translation，切平面到树轴的最短距离（Sec 3.4）
+    d(x)     = 待优化的径向位移场                            [px]
+    I_phi(x) = 2*pi*frac((s(x) + d(x)) / ring_w)            模型相位（Eq.8 形式）
+    E        = mean_{valid} wrap(I_phi - J_phi)^2           唯一目标，无正则项
 
-J_phi = reference phase, MANDATORY from the detect_init npz (no local fallback:
-        the former torch Gabor-bank fallback has been removed so that polish
-        always optimises against the same phase the rings were detected on).
-        Missing 'J_phi' -> RuntimeError.
-        It is then disambiguated per the paper (Sec 3.6 / 4.3) with GLOBAL
-        decisions only:
-          * global SIGN fixed by the "youngest rings at bottom" orientation;
-          * residual half-ring (pi) offset chosen once for the whole image
-            against the zero-displacement radial ramp ("flipping the phase
-            values by 180 deg"); a per-pixel version of this flip was removed
-            (it rewrote J_phi towards the very ramp polish fits, and created a
-            half-ring discontinuity where both candidates were equidistant).
+    J_phi 必须来自 detect_init 的 *_init.npz；缺失直接 RuntimeError。
+    本地 Gabor 兜底已删除，保证抛光与环检测使用同一套参考相位。
 
-NOTE ON PHASE: everything above is WRAPPED phase (mod 2*pi). This file never
-unwraps -- the phase loss only needs the circular residual, so a global 2D
-unwrap would add cost and seam artefacts with zero information gain (same
-design decision as detect_init's iso-contour detector). `wrap()` is a pure
-mod-2*pi folding into (-pi, pi], not an unwrapper.
+二、相位二义性（论文 Sec 3.6 / 4.3，只做整幅图的全局判定）
+    1) 符号：按“最年轻的环位于图像底部”的固定取向确定；
+    2) 半环偏置：在 {0, pi} 中选使整幅图对零形变斜坡 phi0 的圆相位残差最小者。
+    逐像素 pi 翻转已删除（它会用 phi0 改写参考相位，并制造半环不连续）。
+    收敛前提：median|J_phi - phi0| < pi/2；不满足即 BASIN FAIL 终止抛光。
 
-Optimize u = d/ring_w (rings) with Adam lr=0.03, iters=500 (paper value).
+三、严格两阶段（论文 Sec 3.6）
+    Stage 1  polish()：固定 (p, h, ring_w)，逐像素直接优化 u = d/ring_w；
+                       Adam lr=0.03、iters=500（论文值）。全分辨率场，
+                       不使用低秩（coarse-grid / polynomial）近似。
+    Stage 2  reconstruct_color()：固定 d，拟合逐环 RGB 颜色图 c_k(q_r)：
+                       I = R(T, s_r, d, c)                    Eq.7
+                       min mean ||c_k(q_r) - J_rgb||^2         Eq.6
+                       唯一可训练参数是 c；d 全程 detach。
 
-Anti-fold / NO REGULARISER: the paper's FINAL method prevents ring fold-over
-via the phase-based holistic loss (Eq.8) PLUS separating the deformation
-optimisation from the color map into a TWO-STAGE process -- it explicitly
-reports that TV / monotonic / Gaussian-smoothing regularisers did NOT help.
-The former `tv_w` / `--tv` knob has therefore been REMOVED: Eq.8 is the only
-objective and there is no tuning surface left. The distortion field is
-optimised DIRECTLY as a per-pixel field (the paper's 3D field d(q)) -- the
-literal method. The earlier low-rank (coarse-grid / polynomial) approximation
-has been removed.
+四、关键设计决定
+    * 全程使用包裹相位，不做 2D unwrap：圆残差已经足够，unwrap 只会引入接缝伪影。
+    * d 不使用 TV / 单调 / 高斯平滑等正则：论文明确报告它们无益；
+      防折叠依靠整体相位损失（Eq.8）与两阶段分离。
+    * 质量判据不是 final MSE：逐像素场自由度与约束数相同，loss 可构造性降到 0；
+      质量看 basin 闸门（首要 pass/fail）与 foldfrac / roughfrac / basin_jump。
+    * Eq.6 的参考图 J 必须是原始 RGB 照片；npz 里的 'J' 只是灰度投影
+      （detect_init 为 Sec 4.3 的 V 通道所存）。灰度照片直接报错，避免输出恒灰。
+    * Stage 2 只输出纯模型渲染 I，不回填输入照片的高频残差
+      （论文 Sec 3.6 反对 per-pixel appearance matching）。
 
-Stage 1 (this file): polish d with the phase loss only (Eq.8).
-Stage 2 (reconstruct_color): with d FIXED, reconstruct the per-ring early/late
-wood COLOR map c(q_r) -- the colour and deformation are STRICTLY separated.
-    I = R(T, sr, d, c)                                              (Eq.7)
-    minimize E(J_rgb, I) = mean ||c_k(q_r) - J_rgb||^2             (Eq.6)
-The renderer R (lut_lookup_t: differentiable linear interpolation of the
-per-ring 1D LUT) is differentiable, so the colour difference backpropagates
-into c only. c_k(q_r) is a per-ring refinement of the procedural model's
-sawtooth-like colour-saturation profile (Sec 2.1); its falling edge is the
-early->late transition t* (Fig. 9, inverted HSL lightness).
+五、已知偏离 / 局限
+    * 本文件只优化观测平面上的 2D 场 d(x,y)。论文的 d(q) 是 3D 场，第三轴
+      （深度）不参与此处的优化，由 volume_validate 的挤出 / 派生 κ 填充；
+      这是相对论文的欠实现。单照片下第三轴失真也仅能在局部邻域确定
+      （论文 Sec 2.1 的固有限制）。
+    * 符号判定使用相位场竖直梯度的相对判据（信号弱时回退 +1），
+      并非论文的纯几何假设；旋转 / 倾斜朝向下可能失效。
+    * jsmooth（复域高斯平滑，默认 1.5px）与 magpct（有效区阈值，默认 50）
+      是工程选择，论文未给出对应参数。
+    * Stage 2 的 smooth_w 是对颜色图 c 的额外平滑（不作用于 d），
+      属实现层数值稳定措施，论文未显式要求。
+    * 绝对环号不可得：Eq.6-8 只约束环内分数，整环平移由 d 吸收。
 
-2026-11-06 COLOUR FIX: the reference J in Eq.6 MUST be the original RGB photo.
-detect_init.py stores only its grayscale projection ('J' = .convert("L"),
-which is correct for the Gabor detection stage, Sec 4.3 V-channel). Using
-that gray 'J' as the Eq.6 target -- plus a single-channel LUT, 'L'-mode PNG
-and cmap="gray" in the figures -- is why the delivered reconstruction was
-always gray and shared the polished figure's colour. Stage 2 now loads the
-RGB photograph via load_color_reference(), fits a 3-channel c_k(q_r), and
-writes RGB _recon.png / _colormap.png. No residual back-fill, no pseudo-colour,
-no per-pixel appearance matching (all explicitly against Sec 3.6).
-
-Usage (run inside /home/gast/pjj/Automatic_inference, mokume env):
-    python phase_c.py --synth                       # Gate 2a/2b self-test
-    python phase_c.py --samples H18E H03A           # real polish
+六、用法（项目根目录，mokume 环境）
+    python phase_c.py --synth                        # Gate 2a/2b 自检
+    python phase_c.py --samples H18E H03A            # 真实数据抛光
     python phase_c.py --samples H18E H17C H10A H03A H08C --iters 500
+    python phase_c.py --samples H18E --redraw-only   # 只重绘展示图，不改 npz
 
-Layout (defaults): RGB face photo in ./data (<NAME>.png, <F>_col.png, or
-                   <BLOCK>/<F>_col.png), init npz ./init_fields/<NAME>_init.npz,
-                   outputs -> ./c_out/.  A grayscale-only photo is an ERROR.
+七、目录约定（默认）
+    输入：RGB 照片 ./data/<NAME>.png、<F>_col.png 或 <BLOCK>/<F>_col.png；
+          init npz ./init_fields/<NAME>_init.npz（必须含 J_phi 与 Sec 3.4 板位字段）。
+    输出：./c_out/<NAME>_polished.npz、_color.npz、_recon.png、_colormap.png，
+          以及 _polish.png（四联图，需 matplotlib）。
+    灰度照片是错误输入，直接拒绝。
 """
 import argparse
 import json
