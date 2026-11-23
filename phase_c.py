@@ -107,11 +107,14 @@ _FIG_DISABLED = False    # --no-fig：连探测一起跳过（批量默认）
 
 
 def _mpl_usable():
-    """matplotlib 端到端可用性探测——**保留**，因为它挡的是 try/except 抓不到的崩溃。
+    """端到端探测 matplotlib 是否真的能出图。
 
-    这里返回 False 的两个入口：
-      * `_FIG_DISABLED`（--no-fig）：【不启动子进程】，批量执行时零开销；
-      * 子进程探测失败：判定本机 matplotlib 不可用并缓存结果。
+    用途：批量串行时，某些环境 import matplotlib 正常，但 imshow/savefig 会原生
+    崩溃（EXIT=127、无 traceback），try/except 抓不住，会掀掉整个批次。
+    作用：用子进程真实写一张 PNG，成功才缓存 True；--no-fig 时直接返回 False，
+    不启动子进程（批量零开销）。探测失败只跳过展示图，npz 交付不受影响。
+    论文联系：展示图对应论文 Fig.8 的四联视图，属结果呈现；算法链和数值结果
+    不依赖 matplotlib，因此这里失败不能影响论文方法的复现。
     """
     global _MPL_OK
     if _FIG_DISABLED:
@@ -157,10 +160,22 @@ def _mpl_usable():
 
 # ---------------------------------------------------------------- utilities
 def wrap(a):
+    """把相位折回 (-pi, pi]（纯 mod 2*pi 折叠，不是 unwrap）。
+
+    用途：相位损失只需要圆残差，所有相位比较都先经过这里。
+    作用：返回同形状张量，值域 (-pi, pi]，不改变整数环信息。
+    论文联系：对应 Eq.8 的包裹相位残差；论文的相位观测本身就是 mod 2*pi。
+    """
     return (a + math.pi) % (2 * math.pi) - math.pi
 
 
 def blur(x, sigma=5.0):
+    """可分离高斯模糊（4D 张量 B×C×H×W，边界用零填充）。
+
+    用途：对参考相位做复域平滑（平滑 re/im 再取 angle），抑制 Gabor 相位噪声。
+    作用：返回同形状模糊结果；核半径随 sigma 自动取 6*sigma 的奇数尺寸。
+    论文联系：论文未规定该平滑；这是实现层的相位去噪，参数 jsmooth 属工程选择。
+    """
     k = int(6 * sigma) | 1
     r = torch.arange(k, device=x.device, dtype=torch.float32) - k // 2
     g1 = torch.exp(-0.5 * (r / sigma) ** 2)
@@ -173,32 +188,57 @@ def blur(x, sigma=5.0):
 # ---------------------------------------------------------------- core loop
 def polish(J_phi, s_grid, ring_w, valid, d0, iters=500, lr=0.03,
            device="cuda:0", log_every=50, tag="run"):
-    """Optimize the radial displacement field DIRECTLY, exactly as the paper does.
+    """直接优化径向位移场 d(x)，与论文的逐像素优化方式一致。
 
-    The paper (Sec. 3.5/3.6) treats the distortion field d(q) as a field over the
-    (observed) plane and optimises it PER-PIXEL with Adam under the phase loss
-    (Eq.8). We therefore optimise a full-resolution field u = d/ring_w -- NOT a
-    low-rank parameterisation (coarse grid / polynomial). That low-rank form was
-    an earlier implementer's approximation; the paper's final method relies on the
-    phase-based holistic loss + the two-stage deformation/colour separation (NOT
-    on restricting the field's rank) to avoid fold-over.
+    【本函数用途】
+      Stage 1 的唯一实现：在板位与环宽已经固定的前提下，把参考相位 J_phi 与
+      模型相位 2*pi*frac((s+d)/T) 的圆残差降到最小，得到抛光后的位移场 d。
+    【本函数作用】
+      输入 J_phi、s_grid、ring_w、有效区掩码与初场 d0；输出 d（px）以及逐迭代
+      损失。它是 Stage 2 的输入：颜色重建时 d 固定，不再接收梯度。
+    【与论文的联系】
+      对应 Nindel 2023 Sec 3.5/3.6：失真场 d(q) 在观测面上逐像素优化，损失为
+      Eq.8 的相位残差；几何参数来自 Sec 3.4，本函数不重估板位。
 
-    NO REGULARISER (2026-11-01): the paper explicitly reports that TV /
-    monotonic / Gaussian-smoothing regularisers did NOT help; fold-over is
-    prevented by the holistic phase loss + the two-stage separation instead.
-    The former `tv_w` / `--tv` knob has therefore been REMOVED so that this
-    function has exactly one objective (Eq.8) and no tuning surface. Smoothness
-    of the recovered field follows from the band-limited reference phase and the
-    smooth initial guess.
+    【实现方式：全分辨率直接场】
+      优化 u = d/ring_w（单位：环），参数张量与图像同尺寸 (H,W)，不使用
+      coarse-grid / polynomial 低秩近似。低秩形式是早期实现者的近似；论文最终
+      方法依靠“整体相位损失 + 两阶段分离”防止折叠，而不是限制场的秩。
+    【用途 / 作用 / 与论文的联系】
+      · 用途：让 d 具备论文所要求的逐像素表达能力；
+      · 作用：每个像素都有独立自由度，可以拟合局部形变；
+      · 论文联系：Sec 3.6 的 3D 场 d(q) 在本阶段被压到观测平面上的 d(x,y)，
+        第三轴不在此处优化（见文件头“已知偏离 / 局限”）。
 
-    NOTE (empirical, 2026-10-18): the per-pixel field has ONE degree of
-    freedom per phase constraint, so the loss is an exactly-determined
-    per-pixel system -- final_rmse -> 0 is achievable by construction and says
-    NOTHING about field quality. On clean synthetic phase the optimiser still
-    recovers the true field to < 1e-4 px (the init decides the basin); on real
-    (noisy) phase the field additionally absorbs the noise. Quality is
-    therefore judged by roughfrac / basin_jump (see foldfrac_of), never by the
-    final loss alone.
+    【无正则项】
+      论文明确报告 TV / 单调 / 高斯平滑等正则没有帮助；折叠由整体相位损失
+      （Eq.8）与两阶段分离共同抑制。因此旧的 tv_w / --tv 已删除，本函数只有
+      一个目标函数，没有调参面。场的平滑性来自带限参考相位与平滑初场。
+    【用途 / 作用 / 与论文的联系】
+      · 用途：避免正则项把误差抹平成“看似合理、几何错误”的场；
+      · 作用：使损失与论文 Eq.8 严格一致，结果可横向比较；
+      · 论文联系：对应 Sec 3.6 最终方法，不使用任何显式正则。
+
+    【损失与质量判据】
+      逐像素场对每个相位约束恰有一个自由度，系统是“恰好确定”的：
+      final_rmse 趋近 0 可以构造性达到，不能说明场质量。在干净的合成相位上，
+      优化器仍能恢复到优于 1e-4 px 的真值（初值决定落在哪个整数环 basin）；
+      在真实含噪相位上，场会额外吸收噪声。因此质量看 roughfrac / basin_jump
+      （见 foldfrac_of），而不是最终 loss。
+    【用途 / 作用 / 与论文的联系】
+      · 用途：防止把“损失降为 0”误读成“抛光正确”；
+      · 作用：把评估口径固定为 basin 闸门 + 连续性 / 跳变诊断；
+      · 论文联系：这是论文逐像素直接优化 + 单照片反演的固有性质，不是实现
+        缺陷；论文的收敛前提是初场局部相位误差小于 pi/2。
+
+    【参数】
+      J_phi    : 参考相位（包裹相位，来自 detect_init，已完成全局消歧）
+      s_grid   : Sec 3.4 切平面径向坐标 s(x)（px）
+      ring_w   : 环宽 T（px）
+      valid    : 参与损失计算的有效像素掩码
+      d0       : 初场位移（px），决定最终落在哪个整数环 basin
+      iters/lr : Adam 迭代次数 / 学习率（默认 500 / 0.03，论文值）
+    返回 (d_px, hist)：d 单位为 px；hist 为逐迭代相位 MSE。
     """
     H, W = J_phi.shape
     u0 = (d0 / ring_w).clone()          # fixed base, in rings
@@ -220,35 +260,33 @@ def polish(J_phi, s_grid, ring_w, valid, d0, iters=500, lr=0.03,
 
 
 def resolve_phase_sign(J_phi_bank, s_grid, ring_w, valid):
-    """论文 Sec 3.6 + 4.3：消解【参考相位图】上的相位二义性——只做全局判定。
+    """消解参考相位 J_phi 的符号与半环二义性——只做整幅图的全局判定。
 
-    论文原文（Sec 3.6）：
-      "The phase ambiguity on the reference image can be resolved by assuming a
-       fixed orientation, ..."
-    论文原文（Sec 4.3，具体做法）：
-      "... by assuming an image orientation with the youngest rings at the
-       bottom of the image."
-    即方向固定为"最年轻的环在图像底部"⇒ 环号/相位沿 y 向下递增。
+    本函数用途：把 detect_init 给出的包裹相位对齐到论文假设的取向，使其可以
+    直接进入 Eq.8 的抛光。
+    本函数作用：返回消歧后的 J_phi（同形状）；不逐像素改写，不改变几何。
+    与论文的联系：Sec 3.6 假设固定取向；Sec 4.3 明确“最年轻的环在图像底部”。
 
-    本函数只做两次【整幅图共用】的判定，绝不逐像素改写参考相位：
-      (1) 方向（符号）：sgn ∈ {+1,-1}，使相位沿 y 向下递增（"youngest at
-          bottom"）。判据是相位场自身的竖直梯度方向（相邻像素包裹相位差的
-          圆均值），而不是"上下半幅包裹相位的中位数"——后者在半幅跨多个环时
-          恒≈0，等于抛硬币。
-      (2) 半环偏置：环号没有绝对原点，参考相位与零形变圆柱斜坡
-          phi0 = 2*pi*frac(s/T) 之间可能整体差半环（"flip by 180 deg"）。
-          取 off ∈ {0, pi} 中使【全局】圆相位残差最小者。
+    判定一（符号）：sgn ∈ {+1,-1}，使相位沿 y 向下递增。判据是相邻像素包裹
+    相位差的圆均值（竖直分量占主导时才采信，否则回退 +1），而不是上下半幅
+    中位数——后者在半幅跨多环时恒≈0，等于抛硬币。
+    【用途】固定 youngest-at-bottom 方向；【作用】只整体乘 -1；【论文联系】
+    Sec 3.6 / 4.3 的固定取向假设。
 
-    为什么不再是逐像素翻转（2026-11-03 删除的偏离）：
-      旧实现在每个像素上独立选 |Js-phi0| 与 |Js+pi-phi0| 的更小者。这有两个
-      与论文不符的后果：① 判定本身用了 phi0，等于把参考相位"改写"成抛光将要
-      拟合的那条斜坡——(pith,T) 的误差被静默吸收，init_rmse 失真（违反 Sec 3.6
-      "初值局部误差 < pi/2"这个待检验前提）；② 在 d0≈d1 的等距处翻转与否是
-      任意跳变，等于在图上凭空造出一条半环不连续线，而平滑的 d 无法吸收它。
-      论文的 "flipping ... beyond the projected tree center" 是按固定取向给出的
-      【几何】规则（整幅图一个决定），不是逐像素最优拟合；而整环偏置本来就等价
-      于 d 的一个常数平移，由抛光直接吸收（式 6-8 只约束环内分数，不约束绝对环号），
-      所以这里只需保留全局半环判定。
+    判定二（半环偏置）：环号没有绝对原点，J_phi 与零形变圆柱斜坡
+    phi0 = 2*pi*frac(s/T) 可能整体差半环（flip by 180 deg）。在 off ∈ {0,pi}
+    中取使整幅图圆相位残差最小者。
+    【用途】消除相位原点的整体 pi 歧义；【作用】全图共用同一个 off；
+    【论文联系】Sec 3.6 的 180° 翻转；整环偏置等价于 d 的常数平移，由抛光吸收。
+
+    为什么不做逐像素翻转（2026-11-03 删除的偏离）：旧实现逐像素选更接近 phi0 的
+    候选，等于用 phi0 改写参考相位，把 (pith,T) 误差静默吸收；在等距处还会凭空
+    造出半环不连续线。论文的翻转是按固定取向给出的几何规则（整幅图一个决定）。
+
+    收敛闸门：resid = median|J_phi - phi0| ≥ pi/2 时直接报错。初场局部相位误差
+    必须小于半环，否则抛光会落进相邻整数环 basin（fold-over）。
+    【用途】把论文的收敛前提变成显式 pass/fail；【作用】不达标样本终止而非静默
+    放过；【论文联系】Sec 3.6 的 local phase error < pi/2 前提。
     """
     # (1) 方向（符号）：只看相位场自身沿 y 的梯度方向（相邻像素包裹差，1px 跨步
     #     远小于 π 不会卷绕），全程不涉及 phi0。
@@ -299,6 +337,13 @@ def resolve_phase_sign(J_phi_bank, s_grid, ring_w, valid):
 
 # ---------------------------------------------------------------- synth test
 def synth_test(device="cuda:0", iters=300):
+    """Gate 2a：合成相位上的抛光自检（无噪声 + 含噪初值 + 跨 basin 反例）。
+
+    用途：在没有真实照片的情况下验证 polish 能恢复已知 d，并确认初值决定 basin。
+    作用：构造解析位移场与参考相位，跑 polish 后检查相位 RMSE、fold、basin_jump；
+    返回布尔值供 --synth 决定退出码。
+    论文联系：直接检验 Eq.8 的目标与 Sec 3.6 的“初值局部误差 < pi/2”收敛前提。
+    """
     print(f"== synth self-test (Gate 2a, direct field) ==")
     torch.manual_seed(0)
     np.random.seed(0)
@@ -375,10 +420,13 @@ def synth_test(device="cuda:0", iters=300):
 
 
 def _valid_pairs(d, valid):
-    """Neighbour-pair differences restricted to pairs where BOTH pixels are
-    valid. Pixels outside `valid` carry no information (filled with 0), so a
-    gradient taken across the whole image fakes a jump at every
-    valid/invalid border."""
+    """只取“两端都有效”的相邻像素差，供 fold / rough 诊断使用。
+
+    用途：invalid 像素被填 0，若跨整幅图求梯度，会在每个 valid/invalid 边界
+    伪造一次大跳变，污染统计。
+    作用：返回 valid-valid 邻对的 |Δd| 一维数组（横、竖两个方向拼接）。
+    论文联系：诊断指标本身不是论文内容；它服务于检验 Eq.8 解的几何合理性。
+    """
     dx = np.abs(np.diff(d, axis=1))
     dy = np.abs(np.diff(d, axis=0))
     if valid is None:
@@ -392,24 +440,18 @@ def _valid_pairs(d, valid):
 
 
 def foldfrac_of(d, ring_w, valid=None):
-    """Fraction of adjacent VALID pixel pairs whose displacement differs by
-    more than HALF A RING -- the signature of a genuine fold (a pixel sitting
-    in the wrong integer basin shows up as a ~ring_w jump against its
-    neighbours).
+    """统计发生真实折叠的相邻有效像素比例（|Δd| > 半环）。
 
-    Two earlier versions were both wrong, and together they produced the
-    "foldfrac 0.1-0.46 on every real face" scare:
-      (1) the threshold was |grad u| * ring_w > 1, i.e. |dd| > 1 PX between
-          neighbours -- a roughness threshold orders of magnitude below a
-          real fold (~ring_w);
-      (2) the gradient ran across the WHOLE image, but pixels outside
-          `valid` carry no information (they are filled with 0), so every
-          valid/invalid border faked a |dd| ~ |d| jump. On synthetic data
-          with a PERFECT fit (true error < 1e-4 px) this artifact alone
-          reported foldfrac = 0.53, and 0.61 with a noisy init -- the metric,
-          not the field, was broken.
-    Now only neighbour pairs with BOTH pixels valid are counted, against a
-    half-ring threshold.
+    用途：鉴别“像素落进错误整数环 basin”的折叠，而不是普通粗糙度。
+    作用：返回 valid-valid 邻对中 |Δd| > ring_w/2 的比例；0 表示无折叠。
+    论文联系：论文用整体相位损失 + 两阶段分离防折叠；这是对其结果的独立检验，
+    不是论文指标。
+
+    历史上两个错误版本曾制造“每个真实面 foldfrac=0.1–0.46”的假警报：
+      (1) 阈值写成 |Δd| > 1 px，比真实折叠（约一个环宽）小一个数量级；
+      (2) 梯度跨整幅图求，valid/invalid 边界被填 0 后伪造出 |Δd|≈|d| 的跳变，
+          即使完美拟合（误差 <1e-4 px）也会报 0.53。
+    现在只统计两端都有效的邻对，阈值改为半环。
     """
     if isinstance(d, torch.Tensor):
         d = d.detach().cpu().numpy()
@@ -419,12 +461,12 @@ def foldfrac_of(d, ring_w, valid=None):
 
 
 def roughfrac_of(d, ring_w, valid=None):
-    """Fraction of valid-valid neighbour pairs with |dd| > 1 px.
+    """统计相邻有效像素中 |Δd| > 1 px 的比例（连续性诊断）。
 
-    Continuity (roughness) diagnostic, NOT a fold measure: the per-pixel field
-    has one degree of freedom per phase constraint, so on noisy real phase it
-    can interpolate the noise, and THIS is the metric that sees it. A smooth
-    distortion field scores ~0; heavy noise interpolation scores high.
+    用途：逐像素场会把真实相位的噪声也拟合进去，粗糙度是唯一能看见这一点的指标。
+    作用：返回 valid-valid 邻对的粗糙比例；平滑形变场接近 0，噪声插值则很高。
+    论文联系：论文不做此项统计；它用于判断 Eq.8 的解是否在“吸收噪声”，
+    辅助解释 roughfrac 与视觉质量，不参与优化。
     """
     if isinstance(d, torch.Tensor):
         d = d.detach().cpu().numpy()
@@ -434,9 +476,12 @@ def roughfrac_of(d, ring_w, valid=None):
 
 
 def basin_jump_frac(d, d_init, ring_w, valid=None):
-    """Fraction of valid pixels that LEFT the initial field's integer basin
-    (|d - d_init| rounded to whole rings is nonzero). The synth-basin test
-    proved the init decides the basin; this verifies the polish respected it.
+    """统计相对初场发生整环跳变的有效像素比例。
+
+    用途：合成实验已证明“初值决定 basin”；本函数检查抛光有没有擅自换 basin。
+    作用：返回 round((d-d_init)/ring_w) != 0 的有效像素比例；≈0 表示尊重初值。
+    论文联系：对应 Sec 3.6 的收敛前提——只要初场局部误差 < pi/2，解应留在同一
+    整数环分支；跳变说明前提被破坏或优化失败。
     """
     if isinstance(d, torch.Tensor):
         d = d.detach().cpu().numpy()
@@ -455,15 +500,13 @@ def basin_jump_frac(d, d_init, ring_w, valid=None):
 
 # ---------------------------------------------------------------- color stage
 def save_recon_png(path, render, vmin=0.0, vmax=1.0):
-    """把 Stage 2 的【彩色】重建图 I = R(T,sr,d,c) 写成 8-bit PNG（只用 PIL）。
+    """把 Stage 2 的彩色重建图 I = R(T,sr,d,c) 写成 8-bit PNG（只用 PIL）。
 
-    为什么不用 matplotlib：批量执行默认给 phase_c 传 `--no-fig`，matplotlib 的可用性
-    探测与出图整条路径都被短路，而"重建图"是 Stage 2 的交付物，必须无条件产出。
-    四联调试图 `_polish.png` 仍然只在 `--figs` 时生成，两者互不依赖。
-
-    2026-11-06：render 为 (H,W,3) RGB 时写 RGB PNG（论文 Fig.8 第 3 行
-    "frontal view of fit model (diffuse reflectance only)" 是彩色图）；(H,W)
-    灰度输入时仍写 "L"（兼容历史 _diag 测试 / 重绘旧 npz）。
+    用途：保证 --no-fig 批量模式下重建图仍无条件产出（matplotlib 路径被短路时
+    不能连交付图一起丢掉）。
+    作用：输入可为 (H,W,3) RGB 或 (H,W) 灰度，自动裁剪到 [0,1] 并存盘。
+    论文联系：对应 Fig.8 第 3 行 “frontal view of fit model（仅漫反射）”；
+    论文的重建图是彩色，故 RGB 输入写 RGB PNG，不强制转灰。
     """
     a = np.asarray(render, dtype=np.float64)
     a = np.nan_to_num(a, nan=0.0, posinf=vmax, neginf=vmin)
@@ -477,12 +520,14 @@ def save_recon_png(path, render, vmin=0.0, vmax=1.0):
 
 
 def save_colormap_png(path, c_lut_rgb, q_scale=6, ring_scale=6):
-    """输出论文 Figure 8 第 5 行 "fit color map" / Figure 9 的彩色 colorbar。
+    """输出论文 Fig.8 第 5 行 “fit color map” / Fig.9 的彩色 colorbar。
 
-    每环一行 (n_k 行)，横轴是环内生长时间 q_r ∈ [0,1]（n_t 个控制点），
-    像素颜色即拟合出的 c_k(q_r)。锯齿波基础函数的下降沿（早材->晚材的
-    颜色/饱和度变化）在这张图上应清晰可见；这是检验"颜色图是否真的学到
-    了颜色、而非只学到灰度亮度"最直接的产物。
+    用途：把拟合出的逐环颜色图 c_k(q_r) 直接可视化，便于检查早材→晚材的
+    颜色/饱和度下降沿是否真的学到。
+    作用：每环一行（n_k 行），横轴为环内生长时间 q_r∈[0,1]（n_t 个控制点），
+    像素颜色即 c_k(q_r)；灰度输入如实画灰，不伪造彩色。
+    论文联系：对应 Eq.7 的颜色图 c(q_r) 与 Fig.9 的 inverted lightness 表达；
+    这是“颜色图是否真的彩色、而非只学到亮度”的最直接产物。
     """
     a = np.clip(np.asarray(c_lut_rgb, dtype=np.float64), 0.0, 1.0)
     if a.ndim == 2:                      # 灰度 LUT：如实画成灰色，不伪装彩色
@@ -494,11 +539,11 @@ def save_colormap_png(path, c_lut_rgb, q_scale=6, ring_scale=6):
 
 
 def _show_rgb_or_gray(ax, a, title):
-    """彩色 (H,W,3) 直接显示；2D 灰度才套 cmap='gray'。
+    """显示面板：彩色 (H,W,3) 直接画，2D 灰度才套 cmap='gray'。
 
-    论文 Figure 8 第 1 行 "Input texture" 与第 3 行 "fit model" 都是【彩色】图；
-    旧代码对两者无条件 cmap="gray"，把彩色照片和彩色渲染都画成灰度 —— 这正是
-    "重建图与抛光图颜色一致（都是灰）" 的直接来源之一。
+    用途：避免把彩色照片/彩色渲染无条件画成灰度（旧 bug 的直接来源之一）。
+    作用：仅设置坐标轴内容与标题，不做任何颜色转换。
+    论文联系：Fig.8 第 1 行 “Input texture” 与第 3 行 “fit model” 都是彩色图。
     """
     arr = np.asarray(a)
     if arr.ndim == 3 and arr.shape[2] == 3:
@@ -509,12 +554,13 @@ def _show_rgb_or_gray(ax, a, title):
 
 
 def save_polish_figure(out_dir, name, J, rend, shells, d_np):
-    """四联调试图（论文 Figure 8 口径）：输入照片 / 拟合模型渲染 / 晚材壳 / d_opt。
+    """四联调试图：输入照片 / 纯模型渲染 / 晚材壳 / 位移场 d。
 
-    `J` 与 `rend` 均应为【彩色】(H,W,3)。`rend` 必须是【纯模型渲染】
-    I = R(T,sr,d,c)，不得含输入照片的高频残差（见 run_sample 中 Stage 2 的说明）。
-    出图为可选产物，失败绝不掀掉主流程。生产路径与 --redraw-only 共用此函数，
-    保证两张展示图口径永远一致。
+    用途：按论文 Fig.8 的口径提供人工检查视图，生产路径与 --redraw-only 共用，
+    保证两张展示图口径一致。
+    作用：J 与 rend 应为彩色 (H,W,3)；rend 必须是纯模型 I=R(T,sr,d,c)，不含
+    输入照片的高频残差；出图失败只跳过、不影响主流程。
+    论文联系：对应 Fig.8 的输入纹理、fit model、体积结构与形变场四类视图。
     """
     if not _mpl_usable():
         return False
@@ -549,14 +595,14 @@ def save_polish_figure(out_dir, name, J, rend, shells, d_np):
 
 
 def redraw_from_npz(name, init_dir, out_dir, data_dir=None):
-    """只重绘两张展示图为纯模型渲染；不重跑优化、不改动任何 npz。
+    """只重绘展示图，不重跑优化、不改动任何 npz。
 
-    用途：历史批次的结果图含「原图高频残差回填」时，用已保存的
-    *_color.npz(color_render_rgb / color_render / latewood) 与
-    *_polished.npz(d_opt) 原地修正展示层，保留当时完整的拟合结果。
-
-    2026-11-06：优先用彩色 `color_render_rgb`（新格式）重绘彩色交付图；
-    历史 npz 只有灰度 `color_render` 时回退灰度并明确告警（不伪造颜色）。
+    用途：历史批次若曾把输入照片的高频残差回填进展示图，可用已保存的
+    *_color.npz / *_polished.npz 原地修正展示层，同时保留当时的拟合结果。
+    作用：优先读 color_render_rgb 重绘彩色交付图；只有灰度 color_render 时
+    回退灰度并明确告警（不伪造颜色）。
+    论文联系：Fig.8 的 fit model 必须是纯模型渲染 I=R(T,sr,d,c)；
+    重绘只是恢复这一口径，不改变 Eq.6/7 的任何拟合参数。
     """
     z = np.load(os.path.join(init_dir, f"{name}_init.npz"))
     J = z["J"].astype(np.float64)
@@ -589,15 +635,13 @@ def redraw_from_npz(name, init_dir, out_dir, data_dir=None):
 
 
 def lut_lookup_t(cmat, qflat, kidx, n_t):
-    """c_k(q_r) 查询：相邻控制点线性插值（可微，边界处精确取端点）。
+    """按 (环号 k, 环内位置 q_r) 查询颜色图：相邻控制点线性插值（可微）。
 
-    模块级（2026-11-05 提取）：原先是 reconstruct_color 内的内嵌闭包，
-    volume_validate.py 需要在【任意 3D 采样点】上做同一套查询，若各写一份
-    就会出现数值漂移（volume 侧的 depth-0 闭环就不再精确）。提取后两边共用
-    同一份实现。torch 版（供可微优化使用）。
-
-    2026-11-06：支持 cmat 为 (n_k,n_t) 灰度 或 (n_k,n_t,3) RGB（论文 Eq.7 的
-    color map c(q_r) 是彩色）。2D 路径逐位不变；3D 时把插值权重 w 补尾维广播。
+    用途：Stage 2 的可微渲染器 R；volume_validate 在任意 3D 采样点也要用同一套
+    查询，抽到模块级避免两份实现产生数值漂移。
+    作用：输入 cmat 为 (n_k,n_t) 或 (n_k,n_t,3)，返回逐像素查表结果；
+    控制点位置 q=(j+0.5)/n_t，边界精确取端点，梯度可回传到 c。
+    论文联系：对应 Eq.7 的 R(T, s_r, d, c) 与 Eq.6 的颜色图 c_k(q_r)。
     """
     x = torch.clamp(qflat * n_t - 0.5, 0.0, float(n_t - 1))
     i0 = torch.floor(x)
@@ -612,10 +656,12 @@ def lut_lookup_t(cmat, qflat, kidx, n_t):
 
 
 def lut_lookup_np(c_lut, q, k):
-    """lut_lookup_t 的 numpy 版（供体积渲染等非可微路径使用）。
+    """lut_lookup_t 的 numpy 版，供体积渲染等非可微路径使用。
 
-    与 lut_lookup_t 逐位等价：同样的控制点定位 x = clamp(q*n_t-0.5, 0, n_t-1)、
-    同样的线性插值、同样的索引截断。同样支持 (n_k,n_t) 与 (n_k,n_t,3)。
+    用途：在没有 autograd 的场景复用同一套颜色图查询，保证与 Stage 2 一致。
+    作用：逐位等价于 lut_lookup_t（同样的 clamp、线性插值、索引截断），
+    同样支持 (n_k,n_t) 与 (n_k,n_t,3)。
+    论文联系：对应 Eq.7 的同一个颜色图 c_k(q_r)，只是不参与求导。
     """
     n_k, n_t = c_lut.shape[:2]
     x = np.clip(q * n_t - 0.5, 0.0, float(n_t - 1))
@@ -632,47 +678,64 @@ def lut_lookup_np(c_lut, q, k):
 
 def reconstruct_color(J, s_grid, d, ring_w, device, n_t=48, iters=400, lr=0.05,
                      min_cnt=8, smooth_w=0.02):
-    """论文 Sec 3.5/3.6 STAGE 2 —— 颜色图重建，形变 d **固定**（严格两阶段分离）。
+    """Stage 2：固定形变 d，重建逐环颜色图 c_k(q_r)（论文 Sec 3.5/3.6）。
 
-    严格对照论文颜色重建流程逐项核对（2026-11-06 修正"输出恒为灰度"）：
-      [Eq.6]  argmin_{m_r,c,s_r} E(J, I)：J 是参考照片，I 是渲染图。论文的输入是
-              彩色照片（Fig.8 第 1 行；Fig.2 的 albedo 是 RGB 三元组），所以 J 与
-              I 都是 RGB。旧实现拿 detect_init 存的【灰度投影】J=.convert("L")
-              当参考图，颜色信息在进入 Stage 2 之前就被丢弃 —— 这是输出恒灰、
-              且与抛光/输入灰度图同色的根因。现在 J 必须是 (H,W,3) RGB。
-      [Eq.7]  I = R(T, s_r, d, c)：c(q_r) 是"for each ring individually, the
-              color-changes observable as the tree growth forms early and late
-              growth"——即【每环一条、随环内生长时间 q_r 变化的 RGB 颜色函数】，
-              不是逐像素纹理、也不是单通道亮度。c 形状 (n_k, n_t, 3)。
-      [Sec 2.1] color map 只描述 "coarse-level variations as a function of ring
-              growth time"：故仍是 1D LUT（k, q_r 索引），不引入逐像素自由度，
-              不回填原图高频残差（Sec 3.6 明确反对 per-pixel appearance matching）。
-      [Sec 3.6] "separate the optimization of the deformation field from the color
-              map into a two stage process"：d 固定，只优化 c。本函数 detach(d)，
-              唯一 Parameter 是 c；相位损失(Eq.8)在 polish() 的 Stage 1。
-      [Fig.8/9] 第 3 行 "frontal view of fit model (diffuse reflectance only)" =
-              纯模型彩色渲染 I；第 5 行 "fit color map" = 彩色 colorbar；Fig.9
-              用 HSL colorbar 的 inverted lightness 定位晚材过渡 —— 因此 t* 从
-              颜色图的【亮度/明度】求，而不是从 R 通道单独求。
+    【本函数用途】
+      在 d 已由 polish() 确定后，拟合论文 Eq.6 的颜色目标，得到逐环 RGB 颜色图
+      c(q_r) 与纯模型渲染 I=R(T,sr,d,c)。
+    【本函数作用】
+      输入参考照片 J（生产路径必须 RGB）、径向坐标 s_grid、固定位移 d、环宽 T；
+      输出 (c_lut, transitions, render, latewood)。唯一可训练参数是 c，d 全程
+      detach，不接收梯度。
+    【与论文的联系】
+      Sec 3.6 明确要求把形变优化与颜色图优化分成两个阶段；本函数是第二阶段。
 
-    本函数负责下面 (1)-(4)，(5) 在 `polish()`（Stage 1）：
-    (1) 固定 d，逐像素映射到最终径向坐标 r(x) = (s(x)+d(x))/ring_w。
-    (2) r -> 环号 k=floor(r) 与环内归一化坐标 q_r=r-k ∈ [0,1)。
-    (3) 用第 k 环的 1D 查找表 c_k(q_r) 查颜色，控制点 j 位于 q=(j+0.5)/n_t，
-        相邻控制点线性插值（lut_lookup_t），避免硬分箱条带。RGB 三通道各一套。
-    (4) L = mean_valid ||c_k(q_r) - J||^2 + smooth_w*(环内 + 跨环平滑)，
-        backward/step 只更新 c（平滑对每个通道独立求差）。
-    (5) 相位循环损失(Eq.8)与 d 的更新在 polish()，不在本函数。
+    【Eq.6：参考图 J】
+      argmin_{m_r,c,s_r} E(J,I)，J 是原始彩色照片，I 是渲染图。旧实现误用
+      detect_init 存的灰度投影 J=.convert("L")，颜色在进入 Stage 2 前就丢了，
+      这是“输出恒灰”的根因；现在 J 必须是 (H,W,3)。
+    【用途】定义颜色拟合目标；【作用】逐通道比较渲染与照片；【论文联系】
+      Eq.6 的 E(J,I) 与 Fig.8 第 1 行的彩色输入。
 
-    为兼容历史调用（_diag/test_phase_c_cleanup.py 传 2D 灰度 J），当 J 为 2D 时
-    仍走单通道路径、返回 2D render；该路径逐位等价于旧实现，仅用于诊断，
-    **生产路径必须传 RGB**。
+    【Eq.7：颜色图 c(q_r)】
+      c 是“每环一条、随环内生长时间 q_r 变化的 RGB 函数”，形状 (n_k,n_t,3)，
+      不是逐像素纹理，也不是单通道亮度。
+    【用途】作为可微渲染器 R 的唯一材质参数；【作用】线性插值查表生成 I；
+    【论文联系】Eq.7 的 R(T,s_r,d,c) 与 Sec 2.1 的 coarse-level 颜色变化。
 
-    Returns (c_lut, transitions, render, latewood):
-      c_lut      : 彩色 (n_rings, n_t, 3)；灰度输入时 (n_rings, n_t)
-      transitions: (n_rings,) 环内亮度最陡下降处 t*（早材->晚材）
-      render     : 彩色 (H,W,3)；灰度输入时 (H,W)
-      latewood   : (H,W) bool，q_r 越过该环 t* 的像素（晚材壳）
+    【Sec 2.1 / Sec 3.6：不引入逐像素自由度】
+      颜色只按 (环号 k, q_r) 索引，不回填原图高频残差；Sec 3.6 明确反对
+      per-pixel appearance matching。
+    【用途】防止颜色阶段重新拟合照片纹理、破坏跨面一致性；【作用】保持 c 是
+      低维、可跨面共享的表示；【论文联系】Sec 2.1 与 Sec 3.6。
+
+    【计算步骤 (1)-(4)；(5) 在 polish()】
+      (1) r=(s+d)/T：固定 d，逐像素映射到最终径向坐标；
+      (2) k=floor(r)，q_r=r-k ∈ [0,1)；
+      (3) 查第 k 环的 1D LUT，控制点 q=(j+0.5)/n_t，相邻点线性插值；
+      (4) L = mean_valid ||c_k(q_r)-J||^2 + smooth_w*(环内+跨环平滑)，
+          backward/step 只更新 c。
+    【用途】把 Eq.6/7 落成可微优化；【作用】返回颜色图、渲染、t* 与晚材壳；
+    【论文联系】对应 Fig.8 第 3 行纯模型渲染与第 5 行 fit color map。
+
+    【t* 与晚材】
+      每环亮度最陡下降处定义为早材→晚材过渡 t*；晚材壳为 q_r > t* 的像素。
+    【用途】从颜色图导出体积结构；【作用】供 volume_validate 与评估使用；
+    【论文联系】Fig.9 用 HSL colorbar 的 inverted lightness 定位过渡。
+
+    【兼容路径与返回】
+      J 为 2D 时走单通道灰度路径（逐位等价旧实现，仅诊断用）；生产路径必须传
+      RGB。返回 (c_lut, transitions, render, latewood)，形状随输入通道数变化。
+
+    【参数】
+      J        : 参考照片，(H,W,3) RGB（生产）或 (H,W) 灰度（诊断）
+      s_grid   : Sec 3.4 径向坐标 s(x)（px）
+      d        : Stage 1 固定的位移场（px），本函数 detach
+      ring_w   : 环宽 T（px）
+      n_t      : 每环颜色控制点数（默认 48）
+      iters/lr : Adam 迭代次数 / 学习率（默认 400 / 0.05）
+      min_cnt  : 初始化时每个 (k,q) 分箱的最少像素数
+      smooth_w : 颜色图平滑权重（工程稳定项，论文未显式要求）
     """
     dev = torch.device(device)
     Jn = np.asarray(J, dtype=np.float64)
@@ -720,6 +783,7 @@ def reconstruct_color(J, s_grid, d, ring_w, device, n_t=48, iters=400, lr=0.05,
 
     # --- (3) c_k(q_r) 查询：相邻控制点线性插值（可微，边界处精确取端点） ---
     def lookup(cmat, qflat, kidx):
+        """局部封装：固定控制点数 n_t，调用模块级可微查表。"""
         return lut_lookup_t(cmat, qflat, kidx, n_t)
 
     c = torch.nn.Parameter(c0.clamp(0.0, 1.0).clone())     # 唯一被优化的参数
@@ -756,13 +820,13 @@ def reconstruct_color(J, s_grid, d, ring_w, device, n_t=48, iters=400, lr=0.05,
 
 
 def color_synth_test(device="cuda:0", n_t=48):
-    """Gate 2b: a planted COLOR sawtooth (earlywood warm/light -> latewood
-    dark/brown) must be recovered as an RGB color map, not as gray.
+    """Gate 2b：合成彩色锯齿波能否被恢复成 RGB 颜色图（而不是灰）。
 
-    Verifies the paper's Eq.6/7 chain: I = R(T,sr,d,c) is differentiable,
-    minimizing the per-channel COLOR difference to J updates c, d stays fixed,
-    and the fitted c_k(q_r) is a per-ring refinement of the sawtooth base
-    function (its falling edge = the early->late transition t*).
+    用途：验证 Stage 2 的 Eq.6/7 链路——可微渲染、逐通道颜色差、d 固定。
+    作用：植入“早材暖亮、晚材深棕”的彩色锯齿波，检查 c 是否为 RGB、色度是否
+    非零、三通道早/晚材差异是否显著、t* 是否落在植入位置，以及 2D 灰度兼容路径。
+    论文联系：直接检验 Eq.7 的 I=R(T,sr,d,c) 与 Eq.6 的颜色目标；同时验证
+    Sec 3.6 的两阶段分离（d 不接收梯度）。
     """
     print("== color self-test (Gate 2b, RGB) ==")
     torch.manual_seed(0)
@@ -827,16 +891,15 @@ def color_synth_test(device="cuda:0", n_t=48):
 
 # ---------------------------------------------------------------- real run
 def resolve_face(data_dir, name):
-    """Locate the COLOR face photo under all layouts used by this project.
+    """在项目支持的多种目录布局下定位彩色面照片。
 
-    论文 Eq.6 的参考图 J 是【彩色】照片；detect_init 只把它的 .convert("L")
-    灰度版存进 *_init.npz 的 'J'（检测阶段按 Sec 4.3 用亮度/V 通道是论文忠实的），
-    所以 Stage 2 必须回到原始彩色照片。支持三种目录布局：
-      * ./data/<NAME>.png 或 ./data/<F>_col.png           (run_c.sh 的 ./data)
-      * <root>/<BLOCK>/<F>_col.png                        (run_pipeline.sh 的
-        DATA_ROOT=obs_eval/obs，以及 MokumeDataset/<BLOCK>/<F>_col.png)
-      * <root>/<BLOCK>/<NAME>.png                        (ImagePairs 变体)
-    绝不返回 *_ann.png / *_arl.png 标注图（它们是灰度标签，不是外观照片）。
+    用途：Eq.6 的参考图 J 必须是原始彩色照片；detect_init 只把 .convert("L")
+    灰度版存进 npz 的 'J'，Stage 2 必须回到彩色源图，否则输出恒灰。
+    作用：按 ./data/<NAME>.png、<F>_col.png、<BLOCK>/<F>_col.png 等候选顺序
+    返回第一个存在的路径；找不到返回 None。
+    论文联系：Eq.6/7 的 J 与 I 都是彩色（Fig.8 第 1 行）；检测阶段用亮度/V
+    通道是 Sec 4.3 的忠实做法，但颜色重建不能停在灰度投影上。
+    绝不返回 *_ann.png / *_arl.png（它们是灰度标签，不是外观照片）。
     """
     face = name[-1] if name and name[-1] in "ABCDEF" else None
     block = name[:-1] if face else None
@@ -863,13 +926,13 @@ LUMA_W = np.array([0.299, 0.587, 0.114], dtype=np.float64)
 
 
 def rgb_luma(a):
-    """Rec.601 luma of an RGB array (..., 3) -> (...). Linear in the channels,
-    so it commutes with the LUT's linear interpolation (volume_validate's
-    depth-0 closure stays exact).
+    """RGB 的 Rec.601 亮度投影 (... ,3) -> (...)。
 
-    Explicit per-channel arithmetic instead of np.tensordot: numpy 2.5.2 on
-    this machine aborts natively (EXIT=127, no traceback) inside BLAS-backed
-    linalg helpers (same family as the known lstsq/corrcoef crashes).
+    用途：把彩色颜色图/渲染转成与 detect_init 的 .convert("L") 同口径的灰度，
+    供历史键、体积闭环与灰度对照使用。
+    作用：逐通道线性加权；线性运算与 LUT 的线性插值可交换，depth-0 闭环保持精确。
+    论文联系：Fig.9 用 HSL 亮度定位晚材过渡；这里用等价的 Rec.601 luma。
+    实现说明：不用 np.tensordot，因为本机 numpy 2.5.2 在 BLAS 路径会原生崩溃。
     """
     a = np.asarray(a, dtype=np.float64)
     return (a[..., 0] * LUMA_W[0] + a[..., 1] * LUMA_W[1]
@@ -877,15 +940,14 @@ def rgb_luma(a):
 
 
 def load_color_reference(data_dir, name, z, shape, extra_dirs=()):
-    """Load the paper's Eq.6 reference image J as an RGB (H,W,3) float [0,1].
+    """加载 Eq.6 的参考图 J，返回 RGB (H,W,3)、float [0,1]。
 
-    Hard requirement: it must be a genuine colour photograph. detect_init's
-    *_init.npz only stores the GRAYSCALE projection 'J', which is why the old
-    Stage 2 could only ever produce a gray reconstruction. We do NOT silently
-    fall back to that grayscale -- doing so would reproduce the exact bug.
-
-    Also verifies alignment against the stored gray 'J' (same photo + same
-    750x735 LANCZOS downsampling as detect_init) and reports the residual.
+    用途：为 Stage 2 提供真正的彩色参考；npz 里的 'J' 只是灰度投影，不能用于
+    颜色重建。
+    作用：优先读 npz 的 J_rgb；否则在多目录布局中找彩色照片，按 detect_init
+    相同的 (750,735) LANCZOS 尺寸对齐；灰度照片、色度近零、找不到照片都直接报错，
+    不静默回退到灰度。若 npz 有灰度 J，还会报告 luma 对齐残差。
+    论文联系：Eq.6/7 的 J 与 I 都是彩色；静默回退会精确复现“输出恒灰”的旧 bug。
     """
     H, W = shape
     # Preferred: a colour reference stored alongside the init field (future
@@ -946,12 +1008,21 @@ def load_color_reference(data_dir, name, z, shape, extra_dirs=()):
 def run_sample(name, data_dir, init_dir, out_dir, device, iters, lr,
                magpct=50, jsmooth=1.5, quiet=False,
                base_mode="radial", base_deg=4):
-    """单面：抛光（Stage 1）+ 颜色重建（Stage 2），论文 Sec 3.6。
+    """单面完整流程：Stage 1 抛光 + Stage 2 颜色重建（论文 Sec 3.6）。
 
-    base_mode 只保留三条真实可用的初场构造路径：
-      radial  = 直接用 board_place_paper 拟合的径向 o(r)（默认，论文 Sec 3.5 输出）
-      zero    = 从 d=0 起步（复核/审计历史 npz 时用）
-      polyfit = 把 d_init 重拟合为 2D 低阶多项式（旧像素级初场的兼容路径）
+    用途：把一个面的 init npz 变成最终的 d、颜色图、渲染图与诊断量。
+    作用：校验 npz 契约 → 读 J_phi 并做复域平滑 → 构造 valid 与 Sec 3.4 的
+    s(x) → 全局相位消歧 → 构造初场 d0 → polish → 诊断/落盘 → Stage 2 颜色重建
+    → 写 PNG / 可选 ann 评估 / 可选四联图。
+    论文联系：严格按 3.4（板位固定）→ 3.5（初值）→ 3.6（只优化 d，再单独优化
+    颜色）的顺序；不在本函数重估板位或环宽。
+
+    base_mode 是初场构造的复现选项（论文 Sec 3.5 的 d=观测环-理想环）：
+      radial  = 直接使用 board_place_paper 拟合的径向 o(r)（默认）；
+      zero    = 从 d=0 起步（init npz 的 d_init 是历史版本时用）；
+      polyfit = 把 d_init 重拟合为 2D 低阶多项式（旧像素级初场兼容路径）。
+    【用途】在不改变论文几何前提的情况下提供可复算的初值；
+    【作用】初值决定整数环 basin；【论文联系】Sec 3.6 的收敛前提。
     """
     dev = torch.device(device)
     z = np.load(os.path.join(init_dir, f"{name}_init.npz"))
@@ -1122,18 +1193,15 @@ def run_sample(name, data_dir, init_dir, out_dir, device, iters, lr,
                         init_rmse=np.float32(init_rmse), final_rmse=np.float32(final_rmse),
                         foldfrac=np.float32(foldfrac), roughfrac=np.float32(rough),
                         basin_jump=np.float32(jump), param="direct-field")
-    # ---- Stage 2: COMPLETE COLOR reconstruction (paper Eq.6/7). --------------
-    # I = R(T, sr, d, c).  d is FIXED (Sec 3.6 two-stage separation); the only
-    # free parameter is the per-ring RGB color map c(q_r), fitted by minimizing
-    # the per-channel COLOR difference between the rendered image I and the
-    # reference photograph J_rgb -- the sawtooth-like early/late color-saturation
-    # profile of the procedural model is thus fitted and refined, per ring.
+    # ---- Stage 2：完整的颜色重建（论文 Eq.6/7）-------------------------------
+    # I = R(T, sr, d, c)。d 固定（Sec 3.6 的两阶段分离）；唯一的自由参数是逐环
+    # RGB 颜色图 c(q_r)，通过最小化渲染图 I 与参考照片 J_rgb 之间的逐通道颜色差
+    # 来拟合——程序化模型里锯齿状的早材/晚材颜色饱和剖面由此按环逐条拟合与细化。
     #
-    # 2026-11-06: J_rgb is the ORIGINAL RGB photograph.  The npz 'J' is only its
-    # grayscale projection (detect_init.py .convert("L"), correct for the Gabor
-    # detection stage per Sec 4.3 V-channel, but NOT a valid Eq.6 reference).
-    # Using 'J' here was the root cause of the always-gray reconstruction.
-    # --hints / color_hints override stays removed (dead param + cross-face leak).
+    # 2026-11-06：J_rgb 是原始 RGB 照片。npz 里的 'J' 只是它的灰度投影
+    # （detect_init.py 的 .convert("L")，按 Sec 4.3 的 V 通道用于 Gabor 检测是
+    # 正确的，但不是 Eq.6 的合法参考图）。这里用 'J' 正是"重建图恒灰"的根因。
+    # --hints / color_hints 覆盖路径保持删除（死参数 + 跨面泄漏）。
     _here = os.getcwd()
     _root = os.path.dirname(os.path.abspath(init_dir))
     J_rgb = load_color_reference(
@@ -1264,7 +1332,14 @@ def run_sample(name, data_dir, init_dir, out_dir, device, iters, lr,
 
 
 def main():
-    global _FIG_DISABLED
+    """命令行入口：--synth 自检、--redraw-only 重绘，或按 --samples 批量跑。
+
+    用途：解析参数并串行执行单面/多面流程。
+    作用：检查 CUDA 可用性；--no-fig 关闭展示图；--redraw-only 不要求 GPU；
+    普通模式逐样本调用 run_sample。
+    论文联系：本身不含算法；它把 Sec 3.4/3.5 的 npz 输入与 Sec 3.6 的
+    Stage 1/2 串成可复现的批处理。
+    """
     ap = argparse.ArgumentParser()
     ap.add_argument("--synth", action="store_true")
     ap.add_argument("--samples", nargs="*", default=["H18E", "H03A"])
