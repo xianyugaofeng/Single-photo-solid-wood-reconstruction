@@ -1,155 +1,61 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-detect_init.py -- Nindel 等人 2023 年的年轮检测与初始化（第 3.2-3.5 节）
-自包含（需要 GPU）严格遵循论文中确定性的曲变-Gabor 流水线 —— 
-【无】机器学习，【无】U-Net（那是我们用来进行对比的基线方法）
+"""Sec 3.2/3.3：curved Gabor + 相位行走 + 曲线收尾。
 
-对于一张观测到的木块面照片：
-    1. 局部方向场：平滑 Scharr 梯度 -> 在矩形邻域内求平均 -> 旋转 90 度
-       （论文第 3.2 节字面意义上的做法；采用结构张量）
-    2. 弯曲区域（2p+1 条轮廓线 x 2q+1 个采样点），顺应上述方向场
-    3. 根据图块（patch）的峰值计数得到局部环频率
-    4. 完整的二维复数 Gabor K={K_re, K_im}（公式 2-4）
-       与【每一个】弯曲图块进行卷积，然后对所有图块逐像素进行【累加】
-       -> 得到复数滤波图像 I_f=(I_re, I_im)；转为极坐标 I_mag/I_phi
-    5. 【最终】方向场 = 对相位图像 I_phi 本身应用相同的梯度平均过程
-       （论文第 3.2 节最后一段）
-    6. 年轮边界 = 论文中的负过零点 I_phi = +pi/2（**相位即论文原始相位，无任何偏移**）：
-       I_phi=+pi/2 处亮度负向过零（晚材->早材的锐边）；暗线中心在 I_phi=pi、亮线中心在 0。
-       （2026-11-03 删除了 PHASE_OFFSET=-π/2：它把"暗线中心 π"平移成 π/2，等于把环边界
-       钉在晚材带中心，与论文的过零定义差半个晚材带。）
-    7. 年轮提取 = 【论文 3.3 行走法】：在 I_phi≈π/2 处播种，沿局部朝向场双向
-       行走（可跨过相位被压平的缺口），把走过的点栅格化为年轮掩码。
-       （等相位等值线 iso 主检测已于 2026-11-03 删除，只保留 walk。）
-    8. 板材估计 (Sec 3.4) 与初始径向形变场 (Sec 3.5)：现统一委托给同目录的
-       board_place_paper.py 完成（树心投影 + 环阶梯 + 暴力搜索 + Huber IRLS
-       偏移剖面），本文件不再内联 build_init_field 的逐剖面解缠构造
-    9. 可选评估：将追踪出的年轮与手动标注掩码（ann mask）对比 （3px 协议）
-
-Output npz: d_init, valid, ring_width, ring_width_det, across, tangent, J,
-            J_phi, J_mag, I_re, I_im, rings (bool mask), curve_xy, curve_off,
-            pith_x, pith_y, ring_scale, n_curves, curve_resid_med, basin_max,
-            pith_model, k_index, curve_offset, phase_scale, ann_sens,
-            ann_prec, p, q, target, stride, saved_utc
-Usage:
-  python detect_init.py --img data/H18/A_col.png --out init_fields/H18A_init \
-        [--ann data/H18/A_ann.png] [--p 80] [--q 80] \
-        [--on-fail raise|skip]
-  # 板材估计与 d_init 现已内联完成（等价于 board_place_paper.py）；
-  # 若只想对已存在的 *_init.npz 重做板材定位，仍可直接运行 board_place_paper.py
+论文：Nindel et al. 2023, Sec 3.2（p=q=80 的弯曲 Gabor）与 Sec 3.3
+（在 I_phi=+pi/2 播种，沿局部方向场向两侧行走）。
 """
-import argparse
+import math
 import os
-
-# 限制每个进程的 BLAS 线程数：本文件在检测阶段会把 ~55 万条剖面扇出到多核
-# （_period_from_radial_profiles 的 multiprocessing），且通常 3 个面并发运行；
-# 若每个 worker 再各起一整套 OpenBLAS/MKL 线程，会发生严重超订与内存争抢
-# （实测本地直接 OOM/分配失败、多核反而比串行慢）。并行交给 multiprocessing，
-# BLAS 单线程即可；下游 GPU 阶段的 torch FFT 不走 BLAS，不受影响。
-# 用 setdefault 以尊重用户在启动前显式设置的环境变量。
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-os.environ.setdefault("GOTO_NUM_THREADS", "1")
-os.environ.setdefault("OMP_NUM_THREADS", "1")
-os.environ.setdefault("MKL_NUM_THREADS", "1")
-
-import time as _time
-
+import sys
+import time
 import numpy as np
-from PIL import Image
 from scipy import ndimage as ndi
 from scipy.signal import find_peaks
-import time
-import sys
 import multiprocessing as _mp
 
-# 板材估计 (Sec 3.4) + 初始形变场构建 (Sec 3.5) 现统一委托给 board_place_paper.py
-# （单一事实来源），替换原先 detect_init 内联的 build_init_field 逐剖面解缠构造。
-# board_place_paper.py 与本文件同目录，这里把脚本目录加入 sys.path 以保证无论从
-# 哪个工作目录调用都能 import 到它（与 main.py 的做法一致）。
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import board_place_paper as bp
-
-# 年轮提取只保留论文 3.3 的行走法（walk_rings），不再依赖 skimage.find_contours。
-# （等相位等值线 iso 主检测已于 2026-11-03 删除。）
+from data_utils.constants import BORDER, PAPER_H, PAPER_W
+from data_utils.preprocess import pixel_anchors
+from .params import GaborParams, ImageParams, WalkParams
 
 try:
     import torch
     import torch.nn.functional as tF
     _HAS_TORCH = True
-except Exception:                                    # torch missing -> CPU only
+except Exception:
     torch = None
     tF = None
     _HAS_TORCH = False
 
-# ---- tuned constants (see HANDOFF.md; paper uses p=q=80 on 750x735) ----
 SIGMA_ALONG = 12.0     # Gabor滤波器沿环方向的宽度（适应/容忍曲率）
-# 跨环宽度 σ_x 没有常量：它由局部环周期唯一决定（σ_x = 0.25/f，见 curved_gabor_kernel），
-# 只受下面这对物理边界约束。旧的固定 SIGMA_ACROSS=2.5 在细环上会退化成中心-环绕核
-# （实测 27px 环上 |I_im|/|I_re| 仅 0.078 vs 0.362），已于 2026-11-02 彻底移除。
 SIGMA_X_MIN = 3.0      # 自适应跨环宽度的下限 (px)
 SIGMA_X_MAX = 15.0     # 自适应跨环宽度的上限 (px)
-BORDER = 8             # border excluded (convolve padding artifacts)
 HP_SIGMA = 15.0        # highpass sigma for orientation (removes low-freq shading)
-# 论文目标分辨率（Sec 4；p=q=80 的 161×161 patch 尺度基准）。输入先在 detect_init
-# 降采样到此尺寸，下游 phase_c 直接复用写进 npz 的 J，全链一致。
-PAPER_W = 750
-PAPER_H = 735
 MAG_PCTL = 5           # 种子幅度门限分位（20→5：让低幅度/淡年轮也能播种，避免整条环被漏检）
 TRACE_TOL = 0.6        # 相位容差(rad)：现在【仅用于种子选择/带宽】，不再用作行走中断条件
-# 环边界（相位层级）——论文 Sec 3.2 原话（2026-11-03 修正后【不再有任何相位偏移】）：
-#   "we can estimate the location of tree ring boundaries at where I_phi(x,y) = pi/2,
-#    the location of the signal's negative zero crossing."
-# 本实现的相位就是论文式(2)-(4) 的原始相位：K_re=cos（偶）、K_im=sin（奇），
-# P'=P*K（式 1 的卷积；2026-11-03 由"相关"改回"卷积"，否则响应共轭）。对 I(x)=cos(2πfx+φ0) 有 I_phi=+φ0，
-# 故 I_phi=+π/2 ⇔ cos(2πfx+π/2)=-sin(2πfx) ⇔ 亮度负向过零 ⇔ 环边界（晚材->早材的锐边）。
-# 曾经存在的 PHASE_OFFSET=-π/2 把"暗线中心(φ=π)"平移成 π/2，等于把环边界钉在晚材带
-# 中心，与上面这条物理定义差半个晚材带；2026-11-03 已删除该偏移（同时删除 npz 的
-# phase_offset 字段，改为 phase_def 标记）。
 TRACE_TARGET = np.pi / 2.0   # = I_phi=+π/2，论文的负零交叉（真环边界）
 TRACE_MAX_STEPS = 3000       # 动量平滑后单条弧可走很长（原 300 会把长弧截断）
 TRACE_STEP = 1.2             # 行走步长(px)。逐像素(1px)在低梯度区易抖动、易自交断线
 TRACE_MAX_CORR = 0.5         # 每步把点投影回等相位线的最大位移(px)，限制低梯度区爆跳
 PHASE_SMOOTH_SIGMA = 2.0     # 缠绕安全相位平滑(对 e^{iφ} 高斯)：抹掉木材纤维纹理产生的相位"辐条"，
-                             # 使等相位线恢复为干净同心弧（H18D/F 对比：2.0 兼顾去噪与环覆盖率）
 MIN_RING_LEN = 35           # px; below this a "curve" is noise/short spoke, not a ring（50→35：保留近髓心短环）
 MERGE_DIST_BASE = 8.0       # 基础拼接端点间距上限(px)：同环被噪声断开的紧邻长弧直接接起来；
-                             # 仅用于区分"基础门内紧邻"与"(基础门, fade_dist] 大间距"两类桥接
 FADE_DIST = 40.0            # 渐灭端（大间距）桥接命中上限(px)：同环被噪声断开的长弧 / 渐灭端接起来
 BRIDGE_CONT_COS = 0.80      # 方向场连续性门：接缝切向 |cos|>=0.80（约 ±37°）即视为同环续接
 CORRIDOR_BAND = 8.0         # 桥接走廊半宽(px)，大间距桥接时其他曲线落入则拒绝（防跨环）
 CORRIDOR_FULL_DIST = 20.0   # 走廊守卫的"远距"分界(px)：d<=20 只查端点(提速)；d>20 遍历全点
-                            # 并启用"曲线穿过"检测（最强跨环信号，防横向穿过的跨环曲线）
-# 桥接策略已收敛为唯一方案：论文 §3.3 方向场判据 + 放宽距离(fade_dist) + 走廊守卫，
-# 去掉 relax/baseline 冗余分支（消融对比结论见 CHANGELOG 2026-11-04 桥接修复条目）。
 MAX_FREQ = 0.30
-# Ring-scale band-pass window for orientation estimation (px periods).
-# Keeps only spatial periods in [RING_PERIOD_LO, RING_PERIOD_HI]; this removes
-# fine machining texture (saw/sanding marks, <~12px, often ~45 deg) AND low-freq
-# shading, so the orientation field responds to rings, not to processing marks.
-# 注意：带通默认不接入主链，将其删除；其下限 12px 仅用于"开启时"。
-# 真正约束逐 patch 周期裁剪下限的是 RING_PERIOD_LO（下方 np.clip 同此值）——近髓心
-# 15–20px 环靠此下限放行，不被当成 22px 截掉（2026-11-03 由 22 下调）
 RING_PERIOD_LO = 12.0       # 逐 patch 周期裁剪下限(px)：截止 <12px 机加工纹理；放行近髓心 15–20px 环
-                          # （2026-11-03 由 22 下调；论文带通下限，见 argparse period_lo=12–120px）
 RING_PERIOD_HI = 120.0      # 逐 patch 周期裁剪上限(px)：滤除低频光照，与带通上限一致
-
-# ---- [legacy] iso 等值线相关常量（iso 主检测已删除，仅作 --ring-* 兼容默认值）----
-# 年轮提取现只走论文 3.3 的 walk_rings
-
-# ---- 置信门（单级：valid 占比 + |I| 分位）----
-# 2026-11-03 精简：移除"长弧松（RING_CONF_PCTL）/短段严（RING_CONF_PCTL_SHORT）"
-# 两级置信门（统一用单一 RING_CONF_PCTL）；一并移除已废弃的 RING_COS_LEVELS
-# 多层级拼接残留、per-ray 救援及其 RAY_*/RING_RESCUE_NEAR/FRAC 常量、弧长平滑
-# 窗口 POLY_SMOOTH_WIN。
-# 交付链仍保留"掩码闭运算 + 从闭后掩码重提取曲线"（与 per-ray 无关）。
 RING_RESCUE = True          # 交付链开关（--ring-rescue 1/0）：1=base+掩码闭运算+重提取
 RING_CLOSE_ITERS = 1        # [deprecated 2026-11-05] 形态学闭运算已删除；仅保留 CLI 兼容
-
-
-# orientation
 _SCHARR_X = np.array([[-3, 0, 3], [-10, 0, 10], [-3, 0, 3]], dtype=np.float64) / 16.0
 _SCHARR_Y = _SCHARR_X.T.copy()
+PATCH_FREQ_PROM = 0.25          # 峰突出度阈值（相对剖面 std）：低于此的起伏不算峰
+PATCH_FREQ_MIN_PEAKS = 2        # 至少 2 个峰才能定周期
+PATCH_FREQ_PROFILE_SIGMA = 1.5  # 数峰前的 1D 剖面去噪 sigma（仅沿法向，非空间场平滑）
+PATCH_FREQ_CHUNK = 256          # 每次送上 GPU 的 anchor 数（显存/固定开销平衡）
+PERIOD_MP_MIN_ROWS = 4096       # 行数低于此（单测/调试小批量）直接串行，省进程池开销
+PERIOD_MP_MAX_PROCS = 16        # 单进程允许起的 worker 上限（避免与同机其他面并行时 CPU 过度超订）
+BOARD_BORDER_MARGIN = 1.0   # px：第 5 步合法曲线不得触及最外一圈像素
 
 
 def st_orientation(img, sigma_smooth=2.0, box=15, box_sigma=None,
@@ -262,35 +168,6 @@ def resolve_sign(cos_t, sin_t, border=10):
             ax_ = np.where(flip, -ax_, ax_)
             ay_ = np.where(flip, -ay_, ay_)
     return ay_, -ax_                            # back to tangent
-
-
-# ---- 论文 3.2 的逐 patch 频率（数峰）----
-# 论文原意："Because the patch is rotated so that it follows the local orientation,
-# growth rings will always be aligned horizontally when sampled isometrically. This
-# allows estimating the local ring-frequency of a patch from the number of peaks it
-# contains." -> 每个 patch 独立估计自己的 f，再用该 f 生成该 patch 的 Gabor 核
-# （σx=0.25/f 随之自适应）。
-#
-# 论文的 patch 是 (2p+1)×(2q+1)（p=q=80 -> 161×161，见 Sec 3.2 / Fig.4）。
-# 本实现【严格】按此复现：
-#   1) 逐像素一个 (2p+1)×(2q+1) 弯曲 patch，用与 Gabor 累积【同一个】
-#      build_curved_patches_t 行走采样（2p+1 条法向轮廓 × 2q+1 个沿环采样点），
-#      真实贴合局部曲率；
-#   2) 沿环方向 2q+1 条线【全部】参与平均（旧实现只取 5 条、切向仅覆盖 ±40px，
-#      远小于 2q+1=161 的全覆盖，已删除）；
-#   3) 平均后得到一条 2p+1 长的法向剖面，在剖面上数峰 -> 该 patch 的周期；
-#   4) 每个像素独立估计（逐 patch 独立 f），【不做粗网格、不做空间平滑】。
-# 偏离全局 f0 / 粗网格平滑的后果（实测）：某区域真实周期 ≠ 全局谱峰时，核包络与
-# 振荡失配 -> 正交分量塌陷（|I_im|/|I_re| 低）-> 相位退化成二值锯齿/闭合细胞块
-# （H11A、H01D 弱区）。
-PATCH_FREQ_PROM = 0.25          # 峰突出度阈值（相对剖面 std）：低于此的起伏不算峰
-PATCH_FREQ_MIN_PEAKS = 2        # 至少 2 个峰才能定周期
-PATCH_FREQ_PROFILE_SIGMA = 1.5  # 数峰前的 1D 剖面去噪 sigma（仅沿法向，非空间场平滑）
-PATCH_FREQ_CHUNK = 256          # 每次送上 GPU 的 anchor 数（显存/固定开销平衡）
-# 数峰并行化控制（2026-11-03）：_period_from_radial_profiles 把剖面切块扇出到多核，
-# 仅加速、不改任何 find_peaks 调用/阈值/阀门。以下为进程池规模与串行回退阈值。
-PERIOD_MP_MIN_ROWS = 4096       # 行数低于此（单测/调试小批量）直接串行，省进程池开销
-PERIOD_MP_MAX_PROCS = 16        # 单进程允许起的 worker 上限（避免与同机其他面并行时 CPU 过度超订）
 
 
 def _period_one_row(row, sd_i, L):
@@ -417,9 +294,11 @@ def estimate_patch_freq_field(img, cos_t, sin_t, p=80, q=80, device=None):
         # 原 CPU 参考实现 _radial_profiles_cpu 已于 2026-11-03 删除：它只服务本地单测，
         # 与 GPU 路径的结果差在 float32 舍入内，留着反而让"跑的是哪条路径"变得含糊。
         raise NotImplementedError(
-            "estimate_patch_freq_field is GPU-only (build_curved_patches_t + "
-            "grid_sample); use --device auto/cuda. The CPU reference path was "
-            "removed on 2026-11-03.")
+            "estimate_patch_freq_field 需要 GPU（build_curved_patches_t + "
+            "grid_sample）。当前环境 torch 可用性="
+            f"{_HAS_TORCH}，CUDA 可用性="
+            f"{bool(_HAS_TORCH and torch.cuda.is_available())}；"
+            "请在有 CUDA 的机器上运行，或安装带 CUDA 的 torch。")
 
     per = _period_from_radial_profiles(profiles)
     good = (per >= RING_PERIOD_LO) & (per <= RING_PERIOD_HI)
@@ -766,11 +645,10 @@ def curved_gabor_accumulate(img, cos_t, sin_t, anchors, p, q, chunk=512,
         # allocating dead numpy accumulators and later raising a misleading
         # "torch unavailable" message inside the chunk loop.
         raise NotImplementedError(
-            "curved_gabor_accumulate is GPU-only: the batched FFT correlation and "
-            "scatter-add run on torch. Use --device auto/cuda (the paper and the "
-            "remote nodes use an RTX 4090/3090). The orientation field is CPU "
-            "(numpy/scipy); the per-patch frequency field samples its patches on "
-            "the GPU and only peak-counts on the CPU.")
+            "curved_gabor_accumulate 需要 GPU：批量 FFT 相关与 scatter-add 在 "
+            f"torch 上运行。当前 torch 可用性={_HAS_TORCH}，CUDA 可用性="
+            f"{bool(_HAS_TORCH and torch.cuda.is_available())}。"
+            "请在带 CUDA 的机器上运行，或安装带 CUDA 的 torch。")
 
     # si生成每块的起始 anchor 索引 c0块编号
     for ci, s0 in enumerate(range(0, n, chunk)):
@@ -1431,9 +1309,6 @@ def finalize_curves(curves, shape, cos_t=None, sin_t=None):
     return filter_by_extent(kept, shape), n_merged
 
 
-BOARD_BORDER_MARGIN = 1.0   # px：第 5 步合法曲线不得触及最外一圈像素
-
-
 def _inside_curve_mask(c, W, H):
     """逐点判定是否落在画幅闭区间内（坐标必须有限）。"""
     x = c[:, 0]
@@ -1503,34 +1378,6 @@ def legal_curves_for_board(curves, shape, margin=BOARD_BORDER_MARGIN):
     return out
 
 
-def border_filter_stats(curves, shape, margin=BOARD_BORDER_MARGIN):
-    """四类曲线计数（日志 + 单测用），不改动任何曲线。"""
-    W, H = float(shape[0]), float(shape[1])
-    st = dict(n_input=0, n_legal=0, n_edge=0, n_partial_out=0,
-              n_fully_out=0, n_short_or_malformed=0, n_board_input=0)
-    for raw in curves:
-        st["n_input"] += 1
-        c = np.asarray(raw, dtype=np.float64)
-        if c.ndim != 2 or c.shape[1] != 2 or len(c) < 2:
-            st["n_short_or_malformed"] += 1
-            continue
-        ok = _inside_curve_mask(c, W, H)
-        if not ok.any():
-            st["n_fully_out"] += 1
-            continue
-        if not ok.all():
-            st["n_partial_out"] += 1
-            continue
-        x, y = c[:, 0], c[:, 1]
-        if (x.min() < margin or x.max() > W - 1 - margin or
-                y.min() < margin or y.max() > H - 1 - margin):
-            st["n_edge"] += 1
-        else:
-            st["n_legal"] += 1
-    st["n_board_input"] = len(legal_curves_for_board(curves, shape, margin))
-    return st
-
-
 def _wrap_smooth(phi, sigma):
     """缠绕安全的相位平滑：对 e^{iφ} 做高斯平滑后再取角。
 
@@ -1579,497 +1426,81 @@ def mask_from_curves(curves, shape, step=0.5):
     return m
 
 
-def deliver_rings_rescue(phi, mag, target, valid=None, cos_t=None, sin_t=None,
-                         method="auto", sigma=None, level=None, conf_pctl=None,
-                         pith_hint=None, close_iters=None, coh=None, period_lo=None):
-    """交付链唯一事实来源（2026-11-05 重构）。
-
-    链路：detect_rings(walk, 亚像素) -> finalize_curves(方向场桥接 + 边界过滤)
-          -> 直接用这条亚像素曲线按几何栅格化掩码。
-
-    已删除的两步及原因：
-      * 形态学闭运算：3x3 膨胀再腐蚀是无差别连接，会把 corridor 守卫刚拒绝的
-        平行异环粘回来 —— 守卫只在 merge_fragments 的接缝判据里生效，闭运算
-        完全 bypass 它。
-      * 从掩码重提取曲线（骨架化 + 贪心最近邻 + 整数化）：丢掉行走的亚像素
-        精度，且在环闭合/分叉处贪心会走错分支；骨架化失败时旧代码静默回退到
-        原掩码，造成质量断崖。现在曲线就是交付物，掩码只是它的栅格化像，
-        二者逐位自洽（mask == mask_from_curves(curves)）。
-
-    close_iters / pith_hint 仅为向后兼容保留：close_iters 非 0 时打印一次废弃
-    警告并忽略（不再有任何形态学介入）。
-    """
-    if close_iters not in (None, 0):
-        print("[deliver] --ring-close is deprecated and ignored: morphological "
-              "closing removed 2026-11-05 (it would glue parallel rings that the "
-              "corridor guard just rejected).")
-    H, W = phi.shape
-    if cos_t is None or sin_t is None:
-        # merge_fragments 强制方向场（论文 §3.3），不允许几何回退；缺省时用
-        # 与 detect_rings 相同的结构张量一次性估出，保证两条路径同一份场。
-        ex, ey = st_orientation(phi)
-        cos_t, sin_t = resolve_sign(ex, ey)
-    rings, _, _m = detect_rings(phi, mag, target, valid=valid, cos_t=cos_t,
-                                sin_t=sin_t, method=method, sigma=sigma,
-                                level=level, conf_pctl=conf_pctl,
-                                coh=coh, period_lo=period_lo)
-    curves, _n_merged = finalize_curves(rings, (W, H), cos_t=cos_t, sin_t=sin_t)
-    curves = [np.asarray(r, dtype=np.float64) for r in curves]
-    return curves, mask_from_curves(curves, (H, W)), "walk+merge"
+def pack_curves(curves):
+    """曲线列表 -> (curve_xy, curve_off) npz 契约。"""
+    curves = [np.asarray(c, dtype=np.float64) for c in curves if len(c) >= 2]
+    if not curves:
+        return np.zeros((0, 2), np.float64), np.zeros(1, np.int64)
+    off = np.zeros(len(curves) + 1, dtype=np.int64)
+    off[1:] = np.cumsum([len(c) for c in curves])
+    return np.vstack(curves), off
 
 
-def detect_rings(phi, mag, target, valid=None, cos_t=None, sin_t=None,
-                 coh=None, period_lo=None, **_compat):
-    """年轮检测总入口：只保留论文 3.3 的行走法（walk_rings）。
-
-    等相位等值线（iso）主检测已于 2026-11-03 删除。`method` / sigma / level /
-    conf_pctl 等仅为向后兼容，由 **_compat 吞掉，不再使用。
-
-    cos_t/sin_t 为朝向场；缺省时由 phi 用 st_orientation(return_coh=True) 一次性
-    估出 (cos, sin, coh)：cos/sin 交 resolve_sign 展平符号，coh 直接下传 walk_rings，
-    避免 detect_rings 与 walk_rings 各自重算 st_orientation（性能重复计算）。
-    period_lo 为该图最小环宽 T（px），用于 walk_rings 自适应 seed_grid，避免细环漏种子。
-
-    返回 (curves, mask, "walk-contour")
-    """
-    if valid is None:
-        raise RuntimeError("no valid mask")
-    if cos_t is None or sin_t is None:
-        ex, ey, coh = st_orientation(phi, return_coh=True)
-        cos_t, sin_t = resolve_sign(ex, ey)
-    elif coh is None:
-        # cos_t/sin_t 由上游提供：仍用同一份 phi 估一次 coh（只此一次，复用给 walk_rings）
-        _, _, coh = st_orientation(phi, return_coh=True)
-    curves, walk_mask = walk_rings(phi, mag, cos_t, sin_t, target=target,
-                                   valid=valid, coh=coh, period_lo=period_lo)
-    return curves, walk_mask, "walk-contour"
+def unpack_curves(xy, off):
+    """pack_curves 的逆操作：扁平 xy + 偏移 -> 曲线列表。"""
+    xy = np.asarray(xy, dtype=np.float64)
+    off = np.asarray(off, dtype=np.int64)
+    return [xy[off[i]:off[i + 1]] for i in range(len(off) - 1)
+            if off[i + 1] > off[i]]
 
 
-def score_ann_table1(mask, ann_path, tol=3.0, space="work"):
-    """按论文 Table 1 (§4.3) 口径给检出掩码打分 —— 本流水线唯一的评测口径。
+class RingDetector:
+    """Sec 3.2/3.3：curved Gabor 相位场 + 沿方向场行走。"""
 
-    旧的 `eval_vs_ann`（把 ann 二值化 + 检出掩码块或降采样到 256 + 3px）已删除：
-    那等价于约 8.8px@750，比论文宽松约 3 倍，且丢掉了"每环一个点"的定义。
+    def __init__(self, gabor=None, walk=None, image=None, device="cuda:0"):
+        self.gabor = gabor or GaborParams()
+        self.walk = walk or WalkParams()
+        self.image = image or ImageParams()
+        self.device = device
 
-    现在的口径（实现见 eval_table1.evaluate_mask）：
-      * GT = ann 里的整数年份标签（每环一个唯一整数）；
-      * 论文口径 sens = 每环取代表点、该点到最近检出像素 < tol 即匹配；
-      * 另给 sen@8pts / sen@all 两个更严变体（GT 是整条环，单点太任意）；
-      * pre = 命中任一 GT 像素的检出连通分量 / 连通分量总数。
+    def detect(self, inst):
+        g, w = self.gabor, self.walk
+        img = np.asarray(inst.gray, dtype=np.float64)
+        img_bp = img - ndi.gaussian_filter(img, g.hp_sigma)
+        cos_t, sin_t, _coh = st_orientation(img_bp, return_coh=True)
+        cos_t, sin_t = resolve_sign(cos_t, sin_t, border=10)
+        anchors = pixel_anchors(*img.shape)
+        period = estimate_patch_freq_field(img_bp, cos_t, sin_t, g.p, g.q,
+                                           device=self.device)
+        freqs = 1.0 / np.clip(period, g.period_lo, g.period_hi)
+        I_re, I_im, mag, phi = curved_gabor_accumulate(
+            img_bp, cos_t, sin_t, anchors, g.p, g.q, chunk=256,
+            sig_y=g.sigma_along, device=self.device, freqs_field=freqs)
+        valid = mag > 0
+        I_re = ndi.gaussian_filter(I_re, 1.0)
+        I_im = ndi.gaussian_filter(I_im, 1.0)
+        mag = np.hypot(I_re, I_im)
+        phi = np.arctan2(I_im, I_re)
+        I_re = np.where(valid, I_re, 0.0)
+        I_im = np.where(valid, I_im, 0.0)
+        mag = np.where(valid, mag, 0.0)
+        phi = np.where(valid, phi, 0.0)
 
-    返回 dict，含 sens / prec（供 npz 与下游沿用）以及完整分项。
-    """
-    import eval_table1 as _et1          # 延迟导入：_et1 反向依赖本模块
-    r = _et1.evaluate_mask(mask, ann_path, tol=tol, space=space)
-    out = dict(r)
-    out["sens"] = r["sens1"]            # 论文口径（每环 1 点）
-    out["prec"] = r["prec_comp"]
-    out["n_ann"] = r["n_gt"]            # 标注(GT)环数，供末尾 ANN 汇总打印
-    return out
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--img", required=True)
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--ann", default=None, help="manual ann mask (2D GT)")
-    ap.add_argument("--p", type=int, default=80)
-    ap.add_argument("--q", type=int, default=80)
-    ap.add_argument("--no-resize", action="store_true",
-                    help="跳过降采样，保持原生分辨率（默认降到论文 750x735；"
-                         "仅供对比/调试，正式复现不要开）")
-    ap.add_argument("--gabor-bandpass", action="store_true", default=False,
-                    help="对 Gabor 输入做年轮尺度带通(bandpass_ring, period_lo=12–120px)。"
-                         "默认 OFF：直接喂高通原图，维持 Gabor 原始图。实现保留，需要时开启。")
-    ap.add_argument("--device", default="auto",
-                    choices=["auto", "cuda", "cpu"],
-                    help="compute device for the curved-Gabor accumulation. "
-                         "auto (default) = GPU when torch sees one (remote "
-                         "nodes have 4090/3090), else CPU. The GPU path is "
-                         "numerically equivalent to the CPU reference "
-                         "(float32 rounding); patch sampling, the batched FFT "
-                         "correlation and the scatter-add are the three "
-                         "hotspots (79%%/18%%/1%% of runtime at 750px).")
-    ap.add_argument("--force", action="store_true",
-                    help="overwrite an existing --out npz even if present "
-                         "(the run scripts normally skip when the npz exists; "
-                         "use this to rebuild a stale/garbage init field).")
-    ap.add_argument("--on-fail", choices=["raise", "skip"], default="raise",
-                    help="板材定位（树心搜索）失败时：raise（拒绝写出损坏 npz，"
-                         "默认，与旧退化守卫语义一致）或 skip（跳过该样本）。")
-    ap.add_argument("--qc", choices=["warn", "raise"], default="warn",
-                    help="几何自检（resid_med/T、树心是否出图）不通过时："
-                         "warn=照常写盘但 qc_ok=False（默认）；"
-                         "raise=拒绝写 npz，直接报错。")
-    # 2026-11-07: --phase-refine 已删除。论文 Sec 3.4 只允许在初值邻域内
-    # brute-force 搜索，没有“用整幅相位圆相干度重拟合 pith/T”这一步。
-    ap.add_argument("--ring-method", choices=["auto", "iso", "walk"],
-                    default="auto",
-                    help="年轮检测路径：只保留 walk（论文 3.3 行走法，沿朝向场双向追踪，"
-                         "可跨过相位被压平的缺口）。auto/iso 为兼容别名，均走 walk；"
-                         "等相位等值线 iso 主检测已删除。")
-    ap.add_argument("--ring-rescue", type=int, default=int(RING_RESCUE),
-                    help="1(默认)=交付链走 deliver_rings_rescue；"
-                         "0=仅 base+finalize 后直接交付")
-    ap.add_argument("--ring-close", type=int, default=RING_CLOSE_ITERS,
-                    help="[deprecated] 形态学闭运算已删除（2026-11-05），该参数被忽略")
-    # [legacy 兼容] iso 等值线主检测删除后，这三个参数仅透传给 deliver_rings_rescue /
-    # detect_rings，被 **_compat 吞掉，不参与任何复现逻辑。保留 CLI 定义是为了与
-    # eval_table1.py / render_figs.py 三方对齐（main 仍读取 a.ring_sigma 等属性）。
-    ap.add_argument("--ring-sigma", type=float, default=None)
-    ap.add_argument("--ring-level", type=float, default=None)
-    ap.add_argument("--ring-conf", type=float, default=None)
-    ap.add_argument("--ring-target", type=float, default=None, metavar="RAD",
-                    help="追踪的相位层级（弧度）。默认 None = TRACE_TARGET = +pi/2，即论文的"
-                         "'负零交叉'（Gabor 信号的过零点，落在早材中部，距晚材带中心 T/4）。"
-                         "实测本数据集的人工标注压在晚材带中心(phi=pi)，若要与该标注对齐可传"
-                         " --ring-target 3.14159（=pi）。")
-    a = ap.parse_args()
-
-    out_npz = a.out + ".npz"
-    if os.path.exists(out_npz) and not a.force:
-        print(f"[{os.path.basename(a.img)}] {out_npz} exists -- skip "
-              f"(use --force to rebuild a stale/garbage init field)")
-        return
-    
-    # 只能用于外观照片，不能用于标注图
-    pil = Image.open(a.img).convert("L")
-    # --- 输入尺度：降采样到论文分辨率 750x735（W×H）---
-    # 论文 Sec 4 与常量注释（"p=q=80 on 750x735"）一致：750x735 是论文的目标尺度，
-    # 使 161×161 patch 覆盖的物理范围与论文相同，近髓心细环落到 12–120px 可测带。
-    # 下游 phase_c 直接复用本函数写进 npz 的 J，故只需在此降采样一次（全链一致）。
-    if not a.no_resize and pil.size != (PAPER_W, PAPER_H):
-        pil = pil.resize((PAPER_W, PAPER_H), Image.LANCZOS)
-    img = np.array(pil).astype(np.float64)
-    if img.max() > 1.5:
-        img = img / 255.0
-    h, w = img.shape
-    print(f"[{os.path.basename(a.img)}] {w}x{h} "
-          f"(resized to paper {PAPER_W}x{PAPER_H})")
-
-    if a.device == "cpu" or not _HAS_TORCH:
-        print("[device] cpu (reference numpy/scipy path)")
-    elif torch.cuda.is_available():
-        print(f"[device] cuda:0 ({torch.cuda.get_device_name(0)}) "
-              f"-- GPU accumulation")
-    else:
-        print("[device] WARNING: --device auto but torch sees no CUDA; "
-              "the accumulation will fall back to CPU only if you re-run "
-              "with --device cpu (auto would raise).")
-
-    """
-    方向场: 在一个去灰度图像的结构张量
-    论文原方法（平均梯度+旋转90度）在细环上会因正负抵消而失效。
-    改用结构张量：利用梯度平方得到符号稳定的切线方向。
-    先用高通滤波消除低频阴影偏差；再用resolve_sign将残余的±180度
-    符号统一为全局唯一方向（切向切割下环法向场无缠绕）
-    """
-    # 去掉大尺度亮度变化（光照不均、整体明暗梯度）只留细纹理、年轮边缘等高频结构
-    hp = img - ndi.gaussian_filter(img, HP_SIGMA)
-
-    # Gabor 输入预处理：bandpass_ring实现删除，但默认不接入主链（--gabor-bandpass 开启）。
-    # 原因：其高频截止 period_lo=22 会衰减近髓心 15–20px 环，而逐 patch 数峰兜底已能区分
-    # 环/噪声，故暂不采用带通设计，直接喂高通原图（维持 Gabor 原始图）。
-    # 注意：方向场本身也只在 st_orientation 的消融开关里才可能带通（默认 False），不参与带通。
-    img_bp = hp
-    # cos_t sin_t 决定每个位置朝哪个方向采样（该点年轮切向的 x/y 分量）
-    cos_t, sin_t = resolve_sign(*st_orientation(hp))
-    
-    # 论文 Sec 3.2：围绕【每个】像素计算一个弯曲区域（stride=1，逐像素锚点）。
-    # 不再使用 stride_anchors 子采样——原生分辨率下逐像素累加，完全忠实于论文描述。
-    gy, gx = np.mgrid[0:h, 0:w]
-    anchors = np.stack([gx.ravel(), gy.ravel()], axis=1).astype(np.float64)
-
-    # 带通图像 img_bp 已在上方算好（方向场与 Gabor 共用同一份，见该处注释）。
-
-    # ---- 论文 3.2 逐 patch 频率（数峰）：Gabor 频率的【唯一】来源 ----
-    # 论文原意：patch 对齐朝向后年轮水平 -> "estimate the local ring-frequency of a
-    # patch from the number of peaks it contains" -> 用该 f 生成该 patch 的核。
-    # 已删除的两条旧路径（2026-11-02，均实测导致相位场退化，勿回退）：
-    #   ① 全局单频 freq0（方位平均功率谱峰）：宽谱样本（H11A 谱峰 43/50/60/75/100px
-    #      并存）必选错其中一个 -> 核包络与局部周期失配 -> 正交分量塌陷 -> 相位
-    #      退化成二值锯齿/闭合细胞块（H11A、H01D 弱区实测）。
-    #   ② 局部 ACF 周期场（estimate_local_period_field）：窗内自相关存在倍周期歧义
-    #      （P 与 2P 处峰同高），argmax 锁到 2P -> 周期系统性高估 40%（H01D 73.6 vs
-    #      55.7px），且解缠/有效对加权后仍不稳（预注册 A/B 未过门槛）。
-    # 现在只有一条路径：弯曲 patch 内数峰 -> 逐锚点 f -> σ_x=0.25/f 连续自适应。
-    # 仍是【单次累积、单核族、参数随空间连续变化】，满足相位场几何一致性
-    # （相干圆拟合的前提），不做任何"两遍不同核宽混拼"。
-    period_field = estimate_patch_freq_field(img_bp, cos_t, sin_t, a.p, a.q,
-                                             device=a.device)
-    _pf = period_field[BORDER:-BORDER, BORDER:-BORDER]
-    print(f"  patch period field (paper 3.2 peak count): median={np.median(_pf):.1f}px "
-          f"p05={np.percentile(_pf, 5):.1f} p95={np.percentile(_pf, 95):.1f}")
-    period_lo = float(np.percentile(_pf, 5))   # 最小环宽 T（p05 稳健），用于 walk_rings 自适应 seed_grid
-    freqs_field = 1.0 / np.clip(period_field, RING_PERIOD_LO, RING_PERIOD_HI)
-    """
-    完整的2D复数Gabor，在所有弯曲图块curved patches上逐像素累加
-    论文第3.2节：围绕图像中的每个点计算一个弯曲区域
-    以及将所有图块得到的信号P'累加 -> 得到I_f
-    stride=1 => 每个图像像素都是一个锚点，完全符合论文的描述
-    图块是一个顺应局部曲率的2p x 2q像素化区域，步长为1像素
-    这是一个计算量巨大但完全忠实于论文的设置
-    本实现固定 stride=1（逐像素锚点），不再提供 --stride 子采样开关
-    """
-    I_re, I_im, mag, phi = curved_gabor_accumulate(
-        img_bp, cos_t, sin_t, anchors, a.p, a.q, chunk=256,
-        sig_y=SIGMA_ALONG, device=a.device, freqs_field=freqs_field)
-    # 未观测（cnt==0）的像素被curved_gabor_accumulate内部的np.where(m, acc/cnt, 0)归一化操作精确固定为0，
-    # 因此此时这些位置的mag（幅值）严格为0
-    # 下方的Gaussian平滑是对这个0填充场进行的真实卷积，所以它会把真实的年轮相位值渗入到那些0像素中使其变为非零
-    # 从而在已观测/未观测的边界处滋生出幻影年轮（phantom rings）
-    # 将虚假的d_init（下游形变场构建，现由 board_place_paper 接管）输入到幅度门控条件中，并污染已保存的J_phi/J_mag
-    # 在模糊之前捕获已观测掩码，并在之后重新应用它，使未观测像素保持未观测状态
-    # 当每个像素都被观测到时即当前stride=1+钳制目标设置valid全为True
-    # 这个重新掩码操作是一个空操作，所以现有结果的每一位都保持不变
-    valid = mag > 0
-    I_re = ndi.gaussian_filter(I_re, 1.0)
-    I_im = ndi.gaussian_filter(I_im, 1.0)
-    # 用平滑后的实部/虚部重新计算幅度mag与相位phi
-    mag = np.hypot(I_re, I_im)
-    phi = np.arctan2(I_im, I_re)
-    I_re = np.where(valid, I_re, 0.0)   # 与 mag/phi 同一语义
-    I_im = np.where(valid, I_im, 0.0)
-    mag = np.where(valid, mag, 0.0)
-    phi = np.where(valid, phi, 0.0)
-    # 相位 = 论文式(2)-(4)的原始相位，不再施加任何常量偏移。
-    # 环边界即 I_phi=+π/2（负零交叉），暗线中心（峰谷）在 I_phi=π，亮线中心在 0。
-    # 自检：一个良好的带通（滤波器）具有真正的正交（虚部）分量
-    # 退化的（中心-环绕）核会使得|I_im|/|I_re|~0（即表现为二值相位）
-    # 用来快速判断累积出的相位场是正常的带通响应还是退化的二值响应
-    # 选取高幅度像素
-    _hi = mag > np.percentile(mag, 80)
-    _ratio = float(np.median(np.abs(I_im[_hi]) / (np.abs(I_re[_hi]) + 1e-9)))
-    print(f"  phase-field quality |I_im|/|I_re| (hi-mag) = {_ratio:.3f} "
-          f"(~0 => binary/degenerate; >=0.1 => proper bandpass)")
-
-    """
-    从相位图像PHASE image中获取最终的局部方向场（论文第3.2节最后一段）：
-    结构张量 + 全局符号展平统一
-    由于同样的半环符号翻转原因，字面意义上的梯度平均法在相位图像上会发生抵消
-    局部相位场phi出发，估计出整幅图像的一个全局切向方向(tx, ty)和对应的法向across
-    全局符号不再由across[0]>=0 钉死；符号约定见下方across处说明，符合论文 3.6/4.3
-    """
-    # 一次估出 (cos, sin, coh)：cos/sin 交 resolve_sign 展平符号；coh 直接下传
-    # walk_rings，避免下游重复算 st_orientation（性能重复计算问题）。
-    cos_f, sin_f, coh_phi = st_orientation(phi, return_coh=True)
-    cos_f, sin_f = resolve_sign(cos_f, sin_f)
-    # phi的等值线方向反映相位传播方向——对年轮，相位沿径向变化、等值线沿切向延伸
-    # 所以st_orientation(phi) 的次特征向量就是年轮的切向
-    tx, ty = float(np.median(cos_f[BORDER:-BORDER, BORDER:-BORDER])), \
-             float(np.median(sin_f[BORDER:-BORDER, BORDER:-BORDER]))
-    nn = np.hypot(tx, ty) + 1e-12
-    tx, ty = tx / nn, ty / nn
-    across = np.array([-ty, tx])
-    # 论文同构（Nindel 2023）：across（年轮法向）的全局符号不再由 across[0]>=0 钉死；
-    # 其符号由取向场自身的连续性（resolve_sign 结构张量 + 全局展平）决定，剩余的 180 度
-    # 半环符号歧义交给 phase_c.resolve_phase_sign 的【全局】消解（论文 3.6/4.3：
-    # 固定取向 youngest-at-bottom + 整幅图一个半环偏置）。注意这里【不】逐像素翻转：
-    # 本模块已由 resolve_across_seeds 保证 across 的种子间一致性，相位场是全局连续的，
-    # 逐像素翻转只会在等距处凭空造出半环阶跃（2026-11-03 已在 phase_c 删除）。
-
-    # 环边界（相位层级）——论文 Sec 3.2：I_phi = +π/2 即"信号的负零交叉"。
-    # 相位场现在是论文式(2)-(4) 的原始相位（无 PHASE_OFFSET），暗线中心在 π、亮线中心在 0，
-    # 故 +π/2 就是亮度负向过零处（晚材->早材的锐边），无需再"标定"。
-    # 历史提醒：2026-11-01 曾用 PHASE_OFFSET=-π/2 把暗线中心 π 平移到 π/2 再把 target 设成
-    # +π/2，两个错误互相抵消——检测到的其实是晚材带中心而非环边界（ann F1 看着还行，
-    # 因为标注本身也偏粗）。2026-11-03 已删除偏移，target 回到论文的过零含义。
-    ev = dict(sens=0.0, prec=0.0, n_ann=0)      # 无 --ann 时的占位，保证 npz 字段齐全
-    # 追踪层级：默认论文的 +π/2（Gabor 信号的负零交叉）。
-    # 注意（2026-11-03 实测）：该层级在空间上位于早材中部，距晚材带中心约 T/4；
-    # 而本数据集的人工标注画在晚材带中心（phi=pi）。要对齐旧标注可用 --ring-target pi。
-    target = TRACE_TARGET if a.ring_target is None else float(a.ring_target)
-    # 主检测：detect_rings() 只走论文 3.3 的 walk 行走法（iso 已删除）。
-    # --ring-rescue 1（默认）：交付链走 deliver_rings_rescue（唯一事实来源）：
-    rings, mask, _method = deliver_rings_rescue(
-        phi, mag, target, valid=valid, cos_t=cos_f, sin_t=sin_f,
-        method=a.ring_method, sigma=a.ring_sigma, level=a.ring_level,
-        conf_pctl=a.ring_conf, close_iters=a.ring_close,
-        coh=coh_phi, period_lo=period_lo)
-    ev = (score_ann_table1(mask, a.ann) if a.ann and os.path.exists(a.ann)
-          else dict(sens=0.0, prec=0.0, n_ann=0))
-    print(f"detect method={_method} target={target:+.4f} rad (= paper I_phi=+π/2, "
-          f"negative zero crossing = ring boundary) -> {len(rings)} raw curves; "
-          f"ann[Table1] sen={ev['sens']:.3f} pre={ev['prec']:.3f}")
-    # 合并断裂片段，然后丢弃过短曲线（与交付链同一实现）
-    if a.ann and os.path.exists(a.ann):
-        ev = score_ann_table1(mask, a.ann)
-    rw = ring_width_from_phase(phi, across)
-    # ---- 板材估计 (Sec 3.4) + 初始形变场构建 (Sec 3.5) ----
-    # 现统一委托给 board_place_paper.py（单一事实来源），替换原先 detect_init
-    # 内联的 build_init_field 逐剖面解缠构造。board_place 用"树心投影 + 环阶梯
-    # + 暴力搜索 + Huber IRLS 偏移剖面"直接给出物理有界的 d_init∈[-T/2,T/2]，
-    # 天然规避 build_init_field 的整数周期偏移 / 共轭反射退化两类 bug
-    # （见 AUDIT_3.2-3.6.md / CHANGELOG.md）。
-    # ring_width 相位解缠测得的尺度锚定 board_place 的阶梯合并容差与尺度搜索。
-    T_det = float(rw) if (np.isfinite(rw) and rw >= 5.0) else None
-    tol = 0.45 * T_det if T_det is not None else None
-    if T_det is not None:
-        print(f"[board] detect ring_width={T_det:.1f}px (phase unwrap) "
-              f"-> anchors ladder merge + scale search")
-
-    # ---- 第 5 步输入：只接收符合范围边界规则的合法曲线（2026-11-05）----
-    # rings 仍是完整交付曲线（交付掩码 / 评分 / npz 的 curve_xy 完全不变）；
-    # 这里仅为 Sec 3.4/3.5 的树心、环间距与偏移剖面估计构造一份严格合法输入：
-    # 贴边、部分出界、完全出界的曲线都不得原样进入第 5 步。
-    _bst = border_filter_stats(rings, (w, h))
-    curves = legal_curves_for_board(rings, (w, h))
-    print(f"[board] curve filter: delivered={_bst['n_input']} -> step5={len(curves)} "
-          f"(legal={_bst['n_legal']} edge={_bst['n_edge']} "
-          f"partial_out={_bst['n_partial_out']} fully_out={_bst['n_fully_out']} "
-          f"short/malformed={_bst['n_short_or_malformed']})")
-    # Sec 3.4 step 1+2：环距定投影 pith，中位环距定尺度 s0。
-    pith, s0, gap_rel, viol = bp.find_tree_center(
-        curves, (h, w), tol=tol, cos_t=cos_f, sin_t=sin_f,
-        across=across)                                          # step 1+2
-    # viol = 单调性违反比例，是树心可信度的关键诊断：score 侥幸最小但单调性违反
-    # 很大时，pith 不可信。这里只告警（不中止），由 --qc 决定最终处置。
-    if viol is not None and viol > bp.VIOL_REJECT:
-        print(f"[board] WARNING: tree-center monotonicity viol={viol:.2f} "
-              f"> {bp.VIOL_REJECT:.2f} -- score 侥幸最小但单调性违反大，"
-              f"pith=({pith[0]:.1f},{pith[1]:.1f}) 可信度低")
-    if pith is None or s0 is None:
-        msg = (f"[{os.path.basename(a.img)}] tree-center search failed "
-               f"(no usable ring ladder) -- board placement cannot proceed")
-        if a.on_fail == "skip":
-            print(msg + " -- skipped (--on-fail skip)")
-            return
-        raise RuntimeError(msg)
-    # 论文 3.4：T 取自追踪环阶梯的中位间距（find_tree_center 返回的 s0），
-    # 并在初值邻域内 brute-force 搜索确定。
-    # 2026-11-07 相位—径向对齐修正：真实追踪把每个年轮输出成大量短碎片，
-    # 阶梯的中位间距会被环级抽样偏差放大（给定样本 s0=52.34 / 38.32px，而相位
-    # 解缠 T_det=25.43px，T_det/T=0.486 / 0.664）。以这个 s0 为搜索中心时，
-    # span=0.45 的邻域 [0.55*s0, 1.45*s0] = [28.8,75.9] / [21.1,55.6] 把
-    # T_det 排除在外，T 必然停在 1.5~2 倍的真实环周期上；于是
-    # phi0=2*pi*frac(s/T) 的波数 2*pi/T 与 J_phi 的 2*pi/T_det 不一致，Eq.8
-    # 只能让 d 以 mod-T 锯齿形式补偿这条线性相位斜坡（roughfrac 0.2116、
-    # |d|p50 11.94px；对齐后 0.0392 / 6.14px）。
-    # 这里把 brute-force 的【搜索中心】锚定到相位周期 T_det，并把邻域从 ±45%
-    # 收窄到 ±20%：basin 评分对整数倍简并敏感，若邻域宽到能容纳 s0/3
-    # （52.34/3=17.45px），最优点会跳到这个伪周期上（合成实测 T=17.42，
-    # T_det/T=1.460，比修复前更差）。±20% 的窗口 [0.8,1.2]*T_det 只覆盖
-    # 唯一的物理环周期（合成实测 T=26.19、T_det/T=0.971）。
-    # T 仍由阶梯的 basin 评分在 Sec 3.4 邻域内选出；tol 仍是 0.45*T_det，
-    # 语义、来源与传递路径完全不变。与 board_place_paper.py 独立 main 一致。
-    scale_seed = T_det if T_det is not None else s0
-    # Sec 3.4 step 3：初值邻域内 brute force 拟合 radial scaling factor s_r
-    # 与 x-translation h；此后板位固定，Sec 3.5/3.6 只读取。
-    basin, T, x_translation = bp.brute_force_scale(
-        curves, (h, w), pith, across, scale_seed,
-        tol=tol, span=0.20)                                     # step 3
-    if basin is None:
-        raise RuntimeError("[board] Sec 3.4 brute force failed "
-                           "(no usable ring ladder)")
-
-    # ---- 板位 (pith, s_r, h) 到此为止（论文 Sec 3.4）------------------------
-    # 2026-11-07 删除 refine_by_phase：它用整幅相位场的圆相干度做【无界全局】网格搜索
-    # + 坐标下降，与论文 "brute force search in the neighbourhood of the
-    # initial estimate" 相悖；相干度在 pith→∞（径向坐标线性化）时单调变好，实测把
-    # H03A 的树心从 (1174,187.7) 推到 (34705,2875.7)（距离放大 28 倍），使 s(x)
-    # 偏离线性平面从 20.66px 降到 0.44px（98% 线性化）。更严重的是 (pith,T)
-    # 被改写后 d_init 并未重建，初场 d0 与新 s_grid 不自洽，Eq.8 只能把这份几何
-    # 失配全部吸收进 d（rough 0.258→0.212，move 12.45→11.35px）。现在严格
-    # 保留 Sec 3.4 的曲线阶梯估计 + 邻域 brute_force_scale 结果，不再重拟合。
-
-    odeg = bp.odeg_for(len(curves))
-    T, coef, kbar, kscale, k, o, resid = bp.fit_offset_profile(
-        curves, pith, across, x_translation, T, odeg)           # Sec 3.5
-    _, d_init = bp.build_field((h, w), pith, across, x_translation, T,
-                               coef, kbar, kscale)
-    curve_off_prof = bp.wrap_halfT(o, T)
-    resid_med = float(np.median(resid))
-    valid = np.isfinite(d_init)
-    print(f"[board] Sec 3.4: pith=({pith[0]:.1f},{pith[1]:.1f}) "
-          f"x-translation={x_translation:.1f}px s_r={T:.1f}px "
-          f"basin_max={basin:.3f} resid_med={resid_med:.2f}px "
-          f"|d|p50={np.nanmedian(np.abs(d_init)):.2f}px")
-    print(f"target={target:+.2f} kept={len(rings)} "
-          f"ring_w={T:.1f}px valid={valid.mean():.2f}")
-    if basin > 0.5:
-        print(f"WARNING: basin_max={basin:.3f} > 0.5 -- Sec 3.6 收敛条件"
-              f"可能不满足（pith=({pith[0]:.1f},{pith[1]:.1f})）")
-    # ---- QC（2026-11-01）：拦住"能跑完但几何明显错"的 npz -------------------
-    # 实测（H11A/H18D）：resid_med/T 只有 0.20~0.25；一旦周期或树心错，这个比值
-    # 会显著变大，同时 |d| 会被迫达到一整个环。这里用无标度判据，避免依赖 GT。
-    qc = []
-    if T <= 0 or not np.isfinite(T):
-        qc.append(f"ring_width T={T} 非正")
-    ratio = resid_med / T if T > 0 else float("inf")
-    if ratio > 0.30:
-        qc.append(f"resid_med/T={ratio:.2f} > 0.30（周期或树心与曲线不自洽）")
-    # 树心距边缘过近/出图：这时径向坐标在半个图上是退化的
-    margin = 0.02 * min(h, w)
-    if not (-margin <= pith[0] <= w - 1 + margin and -margin <= pith[1] <= h - 1 + margin):
-        qc.append(f"pith=({pith[0]:.1f},{pith[1]:.1f}) 落在图像外（图 {w}x{h}）")
-    qc_ok = (len(qc) == 0)
-    if qc:
-        print("[QC] FAIL " + " | ".join(qc))
-        if getattr(a, "qc", "warn") == "raise":
-            raise RuntimeError(f"[QC] {name} 几何不自洽，拒绝写 npz：" + " | ".join(qc))
-        print("[QC] 已按 --qc warn 继续写盘，但该 npz 的 qc_ok=False，"
-              "下游不应把它当作可信结果")
-    else:
-        print(f"[QC] OK (resid_med/T={ratio:.2f})")
-    if a.ann and ev.get("n_ann", 0):
-        print(f"ANN sens={ev['sens']:.3f} prec={ev['prec']:.3f} "
-              f"(n_det={len(rings)} n_ann={ev['n_ann']})")
-
-    # pack curves: flat xy + offsets (no pickle, npz-safe)
-    if rings:
-        xy = np.concatenate(rings, axis=0).astype(np.float32)
-        # 长度len(rings)+1
-        off = np.cumsum([0] + [len(r) for r in rings]).astype(np.int32)
-    else:
-        raise RuntimeError("no rings found -- check input image / ring target (I_phi=+pi/2) / curved-Gabor params")
-
-    os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
-    np.savez_compressed(
-        a.out + ".npz",
-        d_init=d_init.astype(np.float32), valid=valid,
-        ring_width=np.float32(T),
-        ring_width_det=np.float32(rw),
-        across=across.astype(np.float32),
-        tangent=np.array([tx, ty], dtype=np.float32),
-        J=img.astype(np.float32), J_phi=phi.astype(np.float32),
-        J_mag=mag.astype(np.float32),
-        I_re=I_re.astype(np.float32), I_im=I_im.astype(np.float32),
-        rings=mask,
-        # ---- Sec 3.4 切平面板位 + Sec 3.5 初始形变场 ----
-        # pith_x/pith_y = 树心 z 轴在切平面上的投影 (step 1/2)
-        # x_translation = 切平面到树轴的最短距离 h (step 3, 符号二义取非负)
-        # ring_width    = radial scaling factor s_r (step 3, 经 Sec 3.5 精化)
-        pith_x=np.float32(pith[0]), pith_y=np.float32(pith[1]),
-        x_translation=np.float32(x_translation),
-        sec34_version=np.int32(bp.SEC34_VERSION),
-        ring_scale=np.float32(T), n_curves=np.int32(len(curves)),
-        curve_resid_med=np.float32(resid_med), basin_max=np.float32(basin),
-        pith_model=np.int32(1), k_index=k.astype(np.float32),
-        qc_ok=np.bool_(qc_ok), qc_resid_ratio=np.float32(ratio),
-        curve_xy=xy, curve_off=off,
-        curve_offset=curve_off_prof.astype(np.float32),
-        phase_scale=np.float32(2 * np.pi / rw),
-        phase_def=np.str_("paper_raw"),       # J_phi = 论文式(2)-(4) 原始相位，无任何偏移
-        ann_sens=np.float32(ev["sens"]), ann_prec=np.float32(ev["prec"]),
-        # 论文 Table 1 口径的完整分项（sens=每环1点；8pts/all=更严变体）
-        ann_protocol="table1@work,tol=3px",
-        ann_sens8=np.float32(ev.get("sens8", np.nan)),
-        ann_sens_all=np.float32(ev.get("sensall", np.nan)),
-        ann_sens_pix=np.float32(ev.get("sens_pix", np.nan)),
-        ann_prec_pix=np.float32(ev.get("prec_pix", np.nan)),
-        ann_n_gt=np.int32(ev.get("n_gt", 0)),
-        ann_n_comp=np.int32(ev.get("n_comp", 0)),
-        # ---- provenance: 记录"这批曲线/初场是用什么参数生成的" ----
-        # 下游 phase_c / board_place 不需要这些来重建场（场本身已存），
-        # 但若要 *可复现地重新生成同一份 init* 或审计"哪次运行产出此文件"，
-        # 必须把这些生成参数随 npz 一起落盘，否则只能靠记忆命令行的默认值。
-        p=np.int32(a.p), q=np.int32(a.q),
-        target=np.float32(target),
-        stride=np.int32(1),   # 论文 Sec 3.2：逐像素锚点(stride=1)，不再支持子采样
-        saved_utc=np.int64(int(time.time())),
-    )
-    print(f"saved {a.out}.npz ({len(rings)} curves, {len(xy)} points)")
-
-
-if __name__ == "__main__":
-    main()
+        cos_f, sin_f, coh = st_orientation(phi, return_coh=True)
+        cos_f, sin_f = resolve_sign(cos_f, sin_f)
+        b = self.image.border
+        tx = float(np.median(cos_f[b:-b, b:-b]))
+        ty = float(np.median(sin_f[b:-b, b:-b]))
+        n = math.hypot(tx, ty) + 1e-12
+        tx, ty = tx / n, ty / n
+        across = np.array([-ty, tx], dtype=np.float64)
+        rw = ring_width_from_phase(phi, across)
+        period_lo = float(np.percentile(period[b:-b, b:-b], 5))
+        curves = walk_rings(
+            phi, mag, cos_f, sin_f, target=w.target_phase, valid=valid,
+            step=w.step, max_steps=w.max_steps, seed_tol=w.seed_tol,
+            max_corr=w.max_corr, min_len=w.min_ring_len,
+            coh=coh, period_lo=period_lo)
+        curves, _n_merged = finalize_curves(curves, img.shape, cos_f, sin_f)
+        xy, off = pack_curves(curves)
+        inst.fields.update(
+            J=img.astype(np.float32),
+            J_phi=phi.astype(np.float32), J_mag=mag.astype(np.float32),
+            I_re=I_re.astype(np.float32), I_im=I_im.astype(np.float32),
+            valid=valid.astype(bool), cos_t=cos_f.astype(np.float32),
+            sin_t=sin_f.astype(np.float32), across=across.astype(np.float32),
+            tangent=np.array([tx, ty], dtype=np.float32),
+            ring_width=np.float32(rw), curve_xy=xy.astype(np.float32),
+            curve_off=off, phase_def=np.asarray("I_phi=+pi/2"),
+            H=np.int32(img.shape[0]), W=np.int32(img.shape[1]))
+        return inst
