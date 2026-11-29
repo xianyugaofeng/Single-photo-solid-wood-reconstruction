@@ -1,0 +1,11 @@
+# 运行时依赖（远程服务器部署用）
+# CUDA 版 torch 请按服务器驱动版本安装，例如：
+#   pip install torch --index-url https://download.pytorch.org/whl/cu121
+numpy>=2.0
+scipy>=1.10
+Pillow>=10.0
+opencv-python>=4.8
+torch>=2.0
+
+# 可选：measure_table3.py 的 VGG / DISTS 感知指标
+# torchvision>=0.15
