@@ -65,14 +65,15 @@ Sec 3.4 切平面板位参数的来源（无任何人为扰动）
     （`kappa_from_board_location`，≈ 1/s_rings），并把符号（凸/凹）作为**已披露
     限制**呈现，不产出两种几何（论文 Fig 6 右的 fit 变体依赖该不可定符号）。
 
-PATH POLICY (user rule 2026-11-05)
-----------------------------------
-远程只允许在 /home/gast/pjj 下操作，禁止 /tmp。main() 开头由 assert_allowed_paths()
-守卫所有 CLI 路径与 cwd。脚本由 run_pipeline.sh 在拟合完成后逐面调用。
+PATH POLICY (optional)
+----------------------
+默认不限制目录；如需把读写限制在某个根目录，设置环境变量
+DENDRO_ALLOWED_ROOT=/abs/path。main() 开头由 assert_allowed_paths() 守卫
+所有 CLI 路径与 cwd。
 
 Usage:
   python volume_validate.py --name H01C --init init_fields --color eval_out \
-      --out /home/gast/pjj/pjj_work/verify
+      --out verify
 """
 import argparse
 import json
@@ -82,13 +83,12 @@ import os
 import numpy as np
 from PIL import Image
 
-# ---- reuse the fitting stage's own implementations -------------------------
-# volume_validate.py must not re-implement anything phase_c.py already does:
-# the volume is assembled from the SAME fitted quantities, so a second copy of
-# the colour-LUT query or of the phase disambiguation would silently drift
+# volume_validate.py must not re-implement anything the fitting stage already
+# does: the volume is assembled from the SAME fitted quantities, so a second
+# copy of the colour-LUT query or of the radial geometry would silently drift
 # (the depth-0 closure check would stop being exact). Import instead.
-import phase_c
-import board_place_paper as bp
+from COMMON.board_orientation import SEC34_VERSION, radial_distance
+from COMMON.color_texture import lut_lookup_np
 
 # ---- paper constants -------------------------------------------------------
 MU_EARLY = 6.5                                 # /mm, Sec 4.2 earlywood extinction
@@ -152,30 +152,30 @@ def surface_to_volume_albedo(R):
     alpha = np.where(R >= 1.0, 1.0, alpha)
     return np.clip(alpha, 0.0, 1.0)
 
-# ---- path policy (user rule 2026-11-05) ------------------------------------
-ALLOWED_ROOT = "/home/gast/pjj"
+# ---- path policy -----------------------------------------------------------
+# 默认不限制目录。若部署环境需要把读写限制在某个根目录下，设置环境变量
+# DENDRO_ALLOWED_ROOT=/abs/path 即可（未设置时完全放开，便于任意服务器运行）。
+ALLOWED_ROOT = os.environ.get("DENDRO_ALLOWED_ROOT", "").strip() or None
 
 
 def assert_allowed_paths(items):
-    """远程硬规则：只在 /home/gast/pjj 下操作，禁止 /tmp。"""
+    """可选路径守卫：仅当 DENDRO_ALLOWED_ROOT 设置时限制在该根目录内。"""
+    if not ALLOWED_ROOT:
+        return
+    root = os.path.abspath(os.path.expanduser(ALLOWED_ROOT))
     for label, p in items:
         if not p:
             continue
-        raw = os.path.expanduser(str(p))
-        for cand in (raw, os.path.abspath(raw)):
-            if cand == "/tmp" or cand.startswith("/tmp/"):
-                raise RuntimeError(
-                    f"[path policy] {label}={cand} 指向 /tmp，禁止操作；"
-                    f"请改用 {ALLOWED_ROOT}/pjj_work/ 下的目录")
-            if cand.startswith("/") and not (cand == ALLOWED_ROOT or
-                                             cand.startswith(ALLOWED_ROOT + "/")):
-                raise RuntimeError(
-                    f"[path policy] {label}={cand} 超出允许根目录 {ALLOWED_ROOT}")
+        raw = os.path.abspath(os.path.expanduser(str(p)))
+        if raw != root and not raw.startswith(root + os.sep):
+            raise RuntimeError(
+                f"[path policy] {label}={raw} 超出允许根目录 {root}"
+                f"（由环境变量 DENDRO_ALLOWED_ROOT 指定）")
 
 
 # ----------------------------------------------------------------- utilities
 def _to_u8(a):
-    """float [0,1] -> uint8, same normalisation as phase_c.save_recon_png."""
+    """float [0,1] -> uint8."""
     a = np.asarray(a, dtype=np.float64)
     a = np.nan_to_num(a, nan=0.0, posinf=1.0, neginf=0.0)
     return np.clip(a * 255.0 + 0.5, 0, 255).astype(np.uint8)
@@ -200,7 +200,7 @@ def bilinear(img, xs, ys):
 
 def lut_lookup(c_lut, q, k):
     """c_k(q_r) query -- reused from phase_c (same code as the fitting stage)."""
-    return phase_c.lut_lookup_np(c_lut, q, k)
+    return lut_lookup_np(c_lut, q, k)
 
 
 def save_panel(path, panels):
@@ -306,7 +306,7 @@ class SolidWoodVolume:
         for k in ("c_lut", "transitions", "color_render"):
             if k not in c.files:
                 raise RuntimeError(f"[color] {color_npz} lacks '{k}' -- "
-                                   "run phase_c.py first.")
+                                   "run 3_infer_growth_field.py first.")
         self.c_lut = c["c_lut"].astype(np.float64)
         self.transitions = c["transitions"].astype(np.float64)
         self.color_render = c["color_render"].astype(np.float64)
@@ -327,13 +327,13 @@ class SolidWoodVolume:
         else:
             raise ValueError(deform)
         self.deform = deform
-        # ---- Sec 3.6 消歧后的参考相位：phase_c 落盘，本脚本只读取 ----------
+        # ---- Sec 3.6 消歧后的参考相位：颜色阶段落盘，本脚本只读取 ----------
         # 新 Sec 3.4 契约下这两个字段是必需的；缺失即要求重跑，没有兼容回退。
         for _k in ("J_phi_resolved", "valid_phase"):
             if _k not in c.files:
                 raise RuntimeError(
                     f"[phase] color npz lacks '{_k}' (Sec 3.6 resolved phase) "
-                    f"-- rerun phase_c")
+                    f"-- rerun 3_infer_growth_field.py")
         self.J_phi_resolved = np.asarray(c["J_phi_resolved"], dtype=np.float64)
         self.valid_phase = np.asarray(c["valid_phase"], dtype=bool)
 
@@ -348,7 +348,7 @@ class SolidWoodVolume:
             if _k not in c.files:
                 raise RuntimeError(
                     f"[board] color npz lacks '{_k}' (Sec 3.4 chain) -- rerun")
-        if int(c["sec34_version"]) != bp.SEC34_VERSION:
+        if int(c["sec34_version"]) != SEC34_VERSION:
             raise RuntimeError("[board] Sec 3.4 chain version mismatch -- rerun")
         self.across = np.asarray(c["across"], dtype=np.float64).ravel()
         self.x_translation = float(c["x_translation"])
@@ -358,7 +358,7 @@ class SolidWoodVolume:
         self.s_grid = np.asarray(c["s_grid"], dtype=np.float64)
         self.s_grid_from_npz = True
         # 一致性校验：渲染用的 s_grid 必须等于 Sec 3.4 切平面径向坐标。
-        s_pose = bp.radial_distance(self.pith, self.across,
+        s_pose = radial_distance(self.pith, self.across,
                                     self.x_translation, xx, yy)
         e_pose = float(np.max(np.abs(self.s_grid - s_pose)))
         self.s_mode = "sec34_tangential"
@@ -397,7 +397,7 @@ class SolidWoodVolume:
         Uses the same Sec 3.4 tangential plane placement as the fit, so 3D
         sampling away from the image grid extends the same geometry.
         """
-        return bp.radial_distance(self.pith, self.across,
+        return radial_distance(self.pith, self.across,
                                   self.x_translation, X, Y)
 
     def ring_coord(self, X, Y, depth):
@@ -712,7 +712,7 @@ def board_report(vol):
         "radial_coordinate_mode_errors": vol.s_mode_error,
         "sec34_chain": ("ring-distance projection -> median inter-ring scale "
                         "-> neighbourhood brute force for s_r and x-translation"),
-        "sec34_version": bp.SEC34_VERSION,
+        "sec34_version": SEC34_VERSION,
         "x_translation_px": vol.x_translation,
         "ring_normal_in_image": vol.across.tolist(),
         "s_grid_from_color_npz": vol.s_grid_from_npz,

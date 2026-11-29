@@ -55,9 +55,10 @@ status: 0 有效 / 1 几何越界 / 2 环号越 LUT 域 / 3 非有限或无效�
 CT 只在 eval 侧按各自 shape 线性映射到同一归一化立方体做覆盖统计，
 不参与 cube_vol 构建、不配准、不采样。
 
-PATH POLICY (user rule 2026-11-05)
-----------------------------------
-复用 volume_validate.assert_allowed_paths：远程只允许 /home/gast/pjj，禁止 /tmp。
+PATH POLICY (optional)
+----------------------
+复用 volume_validate.assert_allowed_paths：默认不限制；若设置环境变量
+DENDRO_ALLOWED_ROOT=/abs/path，则所有路径必须位于该根目录内。
 产物一律 npz + PNG + JSON；npz 的 zip 时间戳固定，保证逐位可复现。
 
 Usage
@@ -65,7 +66,7 @@ Usage
   # 全部 cut 资产、共用同一个已声明的反演结果
   python cube_volume_align.py --dataset-root MokumeDataset \
       --init <init_dir> --color <color_dir> --shared-fit H18A \
-      --out /home/gast/pjj/pjj_work/verify/cube_volume_eval
+      --out verify/cube_volume_eval
 
   # 每块用自己的 A 面反演结果（缺结果则整幅 status=4 并如实记录）
   python cube_volume_align.py --dataset-root MokumeDataset \
@@ -81,8 +82,8 @@ import zipfile
 import numpy as np
 from PIL import Image
 
-import board_place_paper as bp
-import phase_c
+from COMMON.board_orientation import SEC34_VERSION
+from COMMON.color_texture import lut_lookup_np
 import volume_validate as vv
 
 # ------------------------------------------------------------------ constants
@@ -322,8 +323,8 @@ def load_fit(init_path, color_path, deform="polished"):
     for k in need_c:
         if k not in c.files:
             raise RuntimeError(f"[fit] color npz lacks '{k}': {color_path}")
-    if int(z["sec34_version"]) != bp.SEC34_VERSION or \
-            int(c["sec34_version"]) != bp.SEC34_VERSION:
+    if int(z["sec34_version"]) != SEC34_VERSION or \
+            int(c["sec34_version"]) != SEC34_VERSION:
         raise RuntimeError("[fit] sec34_version mismatch; rerun Sec 3.4 chain")
 
     J = np.asarray(z["J"], dtype=np.float64)
@@ -422,7 +423,7 @@ def sample_texture(V, X, Y, Z, fill=(0.0, 0.0, 0.0)):
 
     tstar = V["transitions"][kr]
     late = q_r > tstar
-    color = np.clip(phase_c.lut_lookup_np(V["c_lut"], q_r, kr), 0.0, 1.0)
+    color = np.clip(lut_lookup_np(V["c_lut"], q_r, kr), 0.0, 1.0)
     sigma = np.where(late, MU_LATE, MU_EARLY)
 
     inside = ((X >= 0) & (X <= W - 1) & (Y >= 0) & (Y <= H - 1)

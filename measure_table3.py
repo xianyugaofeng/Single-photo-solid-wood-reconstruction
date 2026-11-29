@@ -40,14 +40,14 @@ DATA AVAILABILITY / WHAT ACTUALLY BLOCKS THE OBLIQUE-CUT NUMBERS (read this):
   face mode (below) remains a clearly-labelled PROXY that compares the Stage-2
   face reconstruction against the 256x256 RGB face photo.
 
-USAGE (remote, mokume env, AFTER a full run_test.sh on the 38 blocks):
+USAGE (a machine with torch, AFTER a full pipeline run):
   # ONE run -> complete Table-3 row + all three perception metrics:
   python measure_table3.py --mode face --f1 eval_init \
       --timing eval_out/_pipeline_timing.txt \
       --color-npz-dir eval_out \
       --faces-rgb <ImagePairs/test_data | obs_eval/obs> \
       --device cuda:0 \
-      --vgg-weights /home/gast/pjj/pjj_work/weights/vgg19-dcbb9e9d.pth \
+      --vgg-weights weights/vgg19-dcbb9e9d.pth \
       --out table3.txt --csv table3.csv
   # pairwise (GT cut photo vs generated render), same three metrics:
   python measure_table3.py --mode pair --gen <render dir|file> \
@@ -169,28 +169,19 @@ def aggregate_timing(timing_file):
 
 # ---------------------------------------------------------------- 3. VGG feats
 def assert_allowed_path(label, p):
-    """远程硬规则：只在 /home/gast/pjj 下操作，禁止 /tmp。
+    """可选路径守卫：仅当 DENDRO_ALLOWED_ROOT 设置时限制在该根目录内。
 
-    Windows 本地路径（盘符或反斜杠）直接放行，便于本地 torch-gpu5060 验证；
-    Linux 绝对路径必须是 /home/gast/pjj 之内。与 volume_validate 的守卫一致。
+    未设置该环境变量时完全放开，便于任意服务器/本地直接运行。
     """
-    if not p:
+    root = os.environ.get("DENDRO_ALLOWED_ROOT", "").strip()
+    if not p or not root:
         return
-    raw = os.path.expanduser(str(p))
-    if re.match(r"^[A-Za-z]:", raw) or "\\" in raw:
-        return
-    for cand in (raw, os.path.abspath(raw)):
-        if re.match(r"^[A-Za-z]:", cand) or "\\" in cand:
-            continue                       # Windows 本地路径
-        if cand == "/tmp" or cand.startswith("/tmp/"):
-            raise RuntimeError(
-                f"[path policy] {label}={cand} 指向 /tmp，禁止操作；"
-                f"请改用 /home/gast/pjj/pjj_work/ 下的目录")
-        if cand.startswith("/") and not (
-                cand == "/home/gast/pjj" or
-                cand.startswith("/home/gast/pjj/")):
-            raise RuntimeError(
-                f"[path policy] {label}={cand} 超出允许根目录 /home/gast/pjj")
+    root = os.path.abspath(os.path.expanduser(root))
+    cand = os.path.abspath(os.path.expanduser(str(p)))
+    if cand != root and not cand.startswith(root + os.sep):
+        raise RuntimeError(
+            f"[path policy] {label}={cand} 超出允许根目录 {root}"
+            f"（由环境变量 DENDRO_ALLOWED_ROOT 指定）")
 
 
 def load_vgg(device, weights_path=None):
@@ -751,8 +742,7 @@ def main():
     ap.add_argument("--dists-weights", default=None, help="official dists.pt (optional)")
     ap.add_argument("--vgg-weights", default=None,
                     help="local VGG19 .pth (state_dict) for OFFLINE use; "
-                         "avoids downloading weights on the remote host. "
-                         "Must live under /home/gast/pjj, never /tmp.")
+                         "avoids downloading weights on the remote host.")
     ap.add_argument("--no-style", action="store_true",
                     help="skip the VGG style loss extension column")
     ap.add_argument("--csv", default=None,
@@ -920,13 +910,18 @@ def _selftest():
     assert row["VGG_SWD2"] is None
     assert set(row) == {c[0] for c in TABLE3_COLUMNS}
 
-    # 远程路径守卫
+    # 可选路径守卫（只有设置 DENDRO_ALLOWED_ROOT 时才生效）
+    root = os.path.abspath(os.path.join(".", "_guard_selftest"))
+    os.environ["DENDRO_ALLOWED_ROOT"] = root
     try:
-        assert_allowed_path("t", "/tmp/foo.pth")
-        raise AssertionError("path guard did not reject /tmp")
-    except RuntimeError:
-        pass
-    assert_allowed_path("t", "/home/gast/pjj/pjj_work/weights/vgg19.pth")
+        assert_allowed_path("t", os.path.join(root, "ok.pth"))
+        try:
+            assert_allowed_path("t", os.path.join(root, "..", "outside.pth"))
+            raise AssertionError("path guard did not reject outside root")
+        except RuntimeError:
+            pass
+    finally:
+        os.environ.pop("DENDRO_ALLOWED_ROOT", None)
     print("selftest OK (SWD + DISTS + VGG style + Table-3 row + path guard)")
 
 

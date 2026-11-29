@@ -21,7 +21,7 @@ obs/, and this script verifies that invariant:
     * eval assets are MOVED by default (or COPIED with --copy-eval, leaving the
       source dataset intact -- use this when you want to keep MokumeDataset as-is)
     * obs/ is then asserted to contain nothing but [A-F]_col.png
-    * fitting code (run_*.sh) points at obs/, never at eval/
+    * fitting entry points (1_detect_rings.py / run.py) point at obs/, never at eval/
 
 Usage:
   python split_obs_eval.py --src MokumeDataset --dst obs_eval [--blocks H11 H18 ...]

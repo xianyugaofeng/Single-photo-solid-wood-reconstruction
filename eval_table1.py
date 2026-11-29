@@ -41,8 +41,8 @@ Mokume 数据集的 *_ann.png 不是"单点"，而是【像素级整数年份标
 
 用法
 ----
-  python eval_table1.py --data-dir D:/data/texture/MokumeDataset/H18 \
-      --init-dir D:/data/texture/_diag --faces D F [--tol 3] [--space work]
+  python eval_table1.py --data-dir <含 *_ann.png 的目录> \
+      --init-dir <含 *_init.npz 的目录> --faces D F [--tol 3] [--space work]
 """
 import argparse
 import os
@@ -53,7 +53,7 @@ from PIL import Image
 from scipy import ndimage as ndi
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import detect_init as di
+from COMMON.ring_detection import mask_from_curves, unpack_curves
 
 
 # --------------------------------------------------------------------------- GT
@@ -115,30 +115,19 @@ def scale_gt(gt, ann_shape, work_shape):
 
 
 # ------------------------------------------------------------------- detection
-def detect_for_face(npz_path, level=None, sigma=None, conf=None):
-    """跑与 detect_init 交付链完全一致的检测（deliver_rings_rescue 唯一事实来源），
-    返回 (curves, mask, H, W)。curve_xy 与 mask 逐位一致（曲线从闭后掩码重提取）。"""
+def detect_for_face(npz_path):
+    """读取检测阶段已落盘的最终曲线，栅格化成掩码。
+
+    评测与检测共用同一份 `curve_xy/curve_off`，因此 Table 1 指标与
+    npz 里的曲线逐位一致，不再重复执行一遍检测。
+    """
     d = np.load(npz_path)
-    phi = d["J_phi"].astype(np.float64)
-    if "phase_def" not in d.files:                    # 旧 npz：相位定义不同
-        print(f"[WARN] {os.path.basename(npz_path)} 缺少 phase_def 标记："
-              f"该 npz 早于 2026-11-03 的相位定义修正（J_phi 带 PHASE_OFFSET），"
-              f"其环边界层级与当前 target=+π/2 相差 π/2 —— 请重跑 detect_init")
-    mag = d["J_mag"].astype(np.float64)
-    valid = d.get("valid", None)
-    H, W = phi.shape
-    if valid is None:
-        valid = np.ones((H, W), dtype=bool)
-    valid = valid.astype(bool)
-    cos_f, sin_f = di.resolve_sign(*di.st_orientation(phi))
-    _px = d.get("pith_x", None)
-    _py = d.get("pith_y", None)
-    pith_hint = (float(_px), float(_py)) if (_px is not None and _py is not None) else None
-    rings, mask, method = di.deliver_rings_rescue(
-        phi, mag, di.TRACE_TARGET, valid=valid, cos_t=cos_f, sin_t=sin_f,
-        method="auto", sigma=sigma, level=level, conf_pctl=conf,
-        pith_hint=pith_hint)
-    return rings, mask, H, W, method
+    xy = d["curve_xy"].astype(np.float64)
+    off = d["curve_off"].astype(np.int64)
+    H, W = d["J_phi"].shape if "J_phi" in d.files else d["J"].shape
+    curves = unpack_curves(xy, off)
+    mask = mask_from_curves(curves, (H, W))
+    return curves, mask, H, W, "npz"
 
 
 # ------------------------------------------------------------------ evaluation
@@ -223,9 +212,8 @@ def evaluate_mask(det, ann_path, tol=3.0, space="work"):
                 per_ring=per_ring, shape=dshape)
 
 
-def eval_face(npz_path, ann_path, tol=3.0, space="work", level=None,
-              sigma=None, conf=None):
-    rings, det, H, W, method = detect_for_face(npz_path, level, sigma, conf)
+def eval_face(npz_path, ann_path, tol=3.0, space="work"):
+    rings, det, H, W, method = detect_for_face(npz_path)
     r = evaluate_mask(det, ann_path, tol=tol, space=space)
     r.update(n_curves=len(rings), method=method, det_shape=(H, W))
     return r
@@ -241,9 +229,6 @@ def main():
     ap.add_argument("--tol", type=float, default=3.0, help="论文口径 3px")
     ap.add_argument("--space", choices=["work", "ann"], default="work",
                     help="work=检测工作分辨率下评测(与论文同量纲, 默认)；ann=标注 256 空间")
-    ap.add_argument("--ring-sigma", type=float, default=None)
-    ap.add_argument("--ring-level", type=float, default=None)
-    ap.add_argument("--ring-conf", type=float, default=None)
     ap.add_argument("--detail", action="store_true", help="打印每环距离")
     a = ap.parse_args()
 
@@ -260,8 +245,7 @@ def main():
             print(f"| {f} | — | — | — | — | — | — | — | — | — |  (缺文件) |")
             continue
         try:
-            r = eval_face(npz, ann, tol=a.tol, space=a.space,
-                          level=a.ring_level, sigma=a.ring_sigma, conf=a.ring_conf)
+            r = eval_face(npz, ann, tol=a.tol, space=a.space)
         except Exception as e:                        # 单个面失败不拖垮整张表
             import traceback
             traceback.print_exc()
