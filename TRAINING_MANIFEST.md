@@ -39,8 +39,8 @@
 生成划分文件：
 
 ```bash
-python split_obs_eval.py --src <数据集根目录> --dst obs_eval --copy-eval
-python gen_splits.py --src <数据集根目录>
+python -m tools data isolate --src <数据集根目录> --dst obs_eval --copy-eval
+python -m tools data splits --src <数据集根目录>
 # -> train_blocks.txt、val_blocks.txt、test_blocks.txt、split_report.json
 ```
 
@@ -97,12 +97,12 @@ SG03 SG06  SG15 SG16  TC04 TC05
 
 控制措施：
 
-1. `split_obs_eval.py` 将 `obs/<BLOCK>/[A-F]_col.png` 与 `eval/<BLOCK>/...` 分离，
+1. `python -m tools data isolate` 将 `obs/<BLOCK>/[A-F]_col.png` 与 `eval/<BLOCK>/...` 分离，
    拟合只指向 `obs/`。
 2. `1_detect_rings.py` / `run.py` 只读取显式传入的单张图像路径，不存在可能误扫评测资产的
    隐式目录遍历。
-3. 标注只由 `eval_table1.py` 在推理完成后读取。
-4. `gen_splits.py` 校验训练/测试、验证/测试互不相交。
+3. 标注只由 `python -m tools eval` 在推理完成后读取。
+4. `python -m tools data splits` 校验训练/测试、验证/测试互不相交。
 
 任何报告数值都必须由评测脚本读取**评测目录**产生，禁止在这些资产上调参。
 
@@ -114,8 +114,8 @@ SG03 SG06  SG15 SG16  TC04 TC05
 - **适配时间**：按面、按阶段分别计时。代码本身不落盘计时文件，建议在外部包装：
 
   ```bash
-  /usr/bin/time -v python 1_detect_rings.py --img <照片> --out init_fields --device auto
-  /usr/bin/time -v python 3_infer_growth_field.py --init <npz> --data <目录> --out eval_out --device auto
+  /usr/bin/time -v python 1_detect_rings.py --img <照片> --out results/init --device auto
+  /usr/bin/time -v python 3_infer_growth_field.py --init <npz> --data <目录> --out results/infer --device auto
   ```
 
 请分别报告两个阶段。检测阶段是瓶颈（`p = q = 80` 时需对所有像素累加曲变 Gabor）。
@@ -135,7 +135,7 @@ SG03 SG06  SG15 SG16  TC04 TC05
 | 初始场 | 逐环偏移剖面 | 环阶梯上的 Huber IRLS（Sec. 3.5） |
 | 抛光 | 全分辨率直接优化、相位残差、无正则 | 相同（`polish`，500 次，lr 0.03） |
 | 颜色 | 逐环 `c_k(q_r)`，形变冻结 | 相同（`reconstruct_color`，Eq. 6–7） |
-| 标注使用 | 仅评测（Table 1） | 仅评测（`eval_table1.py`） |
+| 标注使用 | 仅评测（Table 1） | 仅评测（`python -m tools eval`） |
 | 救援 / 回退分支 | 论文中不存在 | 本实现已删除 |
 
 逐节证据见 `AUDIT_3.2-3.6.md`。
@@ -151,10 +151,10 @@ SG03 SG06  SG15 SG16  TC04 TC05
 | `<NAME>_color.npz` | `3_infer_growth_field.py` | 颜色图、渲染、晚材过渡 |
 | `<NAME>_recon.png` | `3_infer_growth_field.py` | 纯模型渲染 |
 | `<NAME>_colormap.png` | `3_infer_growth_field.py` | 逐环颜色图 |
-| `*_gabor_phase.png`、`*_detected_rings.png` | `render_figs.py` | 方法示意图 |
-| Table 1 指标 | `eval_table1.py` | 年轮检测 |
-| Table 3 指标 | `measure_table3.py` | 感知指标 |
-| 体积报告 | `volume_validate.py` | 体积一致性 |
+| `*_gabor_phase.png`、`*_detected_rings.png` | `python -m tools report figs` | 方法示意图 |
+| Table 1 指标 | `python -m tools eval` | 年轮检测 |
+| Table 3 指标 | `python -m tools report table3` | 感知指标 |
+| 体积报告 | `python -m tools volume` | 体积一致性 |
 
 ---
 

@@ -7,7 +7,7 @@ import os
 import numpy as np
 from PIL import Image
 
-from .constants import PAPER_H, PAPER_W
+from .paths import PAPER_H, PAPER_W
 from .paths import resolve_face
 from .preprocess import normalize_to_01
 

@@ -24,7 +24,7 @@
 
 - Python 3.10+
 - PyTorch 2.x（阶段 1 需要 CUDA；阶段 3 可用 CPU 但较慢）
-- numpy、scipy、Pillow、opencv-python
+- numpy、scipy、Pillow
 
 ```bash
 pip install -r requirements.txt
@@ -37,7 +37,7 @@ pip install -r requirements.txt
 **Step 0：数据隔离（评测资产不得进入拟合目录）**
 
 ```bash
-python split_obs_eval.py --src <数据集根目录> --dst obs_eval --copy-eval
+python -m tools data isolate --src <数据集根目录> --dst obs_eval --copy-eval
 # obs_eval/obs/<BLOCK>/[A-F]_col.png   -> 拟合输入
 # obs_eval/eval/<BLOCK>/...            -> 标注、斜切面、CT（仅评测）
 ```
@@ -46,51 +46,52 @@ python split_obs_eval.py --src <数据集根目录> --dst obs_eval --copy-eval
 
 ```bash
 python 1_detect_rings.py --img obs_eval/obs/H18/A_col.png \
-       --out init_fields --device auto
-# 输出 init_fields/H18A_init.npz
+       --out results/init --device auto
+# 输出 results/init/H18A_init.npz
 ```
 
 **Step 2（可选）：仅重做板材定位**
 
 ```bash
-python 2_estimate_board.py --init init_fields/H18A_init.npz
+python 2_estimate_board.py --init results/init/H18A_init.npz
 ```
 
 **Step 3：相位抛光 + 颜色重建**
 
 ```bash
-python 3_infer_growth_field.py --init init_fields/H18A_init.npz \
-       --data obs_eval/obs --out eval_out --device auto
-# 输出 eval_out/H18A_polished.npz、H18A_color.npz、H18A_recon.png、H18A_colormap.png
+python 3_infer_growth_field.py --init results/init/H18A_init.npz \
+       --data obs_eval/obs --out results/infer --device auto
+# 输出 results/infer/H18A_polished.npz、H18A_color.npz、H18A_recon.png、H18A_colormap.png
 ```
 
 **Step 4：一键运行完整流程**
 
 ```bash
 python run.py all --img obs_eval/obs/H18/A_col.png \
-       --data obs_eval/obs --out eval_out --device auto
+       --data obs_eval/obs --out results/infer --device auto
 ```
 
 **Step 5：评测**
 
 ```bash
 # Table 1：年轮检测（3 px 口径）
-python run.py eval --data-dir obs_eval/eval/H18 --init-dir init_fields \
+python run.py eval --data-dir obs_eval/eval/H18 --init-dir results/init \
        --init-prefix H18 --faces A
 
 # Table 3：感知指标
-python measure_table3.py --mode face --f1 init_fields --color-npz-dir eval_out \
-       --faces-rgb obs_eval/obs --device auto --out table3.txt --csv table3.csv
+python -m tools report table3 --mode face --f1 results/init --color-npz-dir results/infer \
+       --faces-rgb obs_eval/obs --device auto --out results/eval/table3.txt \
+       --csv results/eval/table3.csv
 
 # 体积一致性
-python volume_validate.py --name H18A --init init_fields --color eval_out --out verify
+python -m tools volume --name H18A --init results/init --color results/infer --out results/eval/volume
 ```
 
 **Step 6：可视化**
 
 ```bash
-python render_figs.py --npz init_fields/H18A_init.npz \
-       --col obs_eval/obs/H18/A_col.png --outdir figs
+python -m tools report figs --npz results/init/H18A_init.npz \
+       --col obs_eval/obs/H18/A_col.png --outdir results/figs
 ```
 
 ## 项目结构
@@ -104,19 +105,33 @@ COMMON/                 论文各阶段的类实现
   growth_field.py       Sec 3.6 Stage 1：相位抛光
   color_texture.py      Sec 3.6 Stage 2：逐环颜色图
   pipeline.py           三阶段编排
-  contours.py           OpenCV 轮廓后处理/绘制
+oblique/                斜切面评测子系统
+  config.py             冻结常量与 spec（单一真源）
+  luts.py               作者硬编码切面/面 LUT 复刻与校验
+  volume.py             反演结果 -> cube_vol -> 虚拟切面采样
+  compare.py            真实 cut 照片、差异统计、确定性产物
+  discover.py           数据集资产枚举与结果定位
+  verify.py             索引往返 / 轴序 / depth-0 自检
+  metrics.py            DISTS / VGG-SWD2 / VGG-style 感知指标
+  hints.py              观测面颜色提示（eval-only）
+  cli.py                命令行编排入口
 data_utils/             图像、npz、路径、曲线等底层工具
+results/                全部运行产物（见 results/README.md）
 1_detect_rings.py       阶段 1 入口
 2_estimate_board.py     阶段 2 入口（可选）
 3_infer_growth_field.py 阶段 3 入口
 run.py                  统一 CLI
-eval_table1.py          Table 1 评测
-render_figs.py          方法示意图渲染
-volume_validate.py      体积一致性验证
-measure_table3.py       Table 3 感知指标
-cube_volume_align.py    立方体 / CT 对齐工具
-split_obs_eval.py       拟合/评测数据隔离
-gen_splits.py           训练/验证/测试块划分
+tools/                  后处理工具包（python -m tools <group>）
+  data.py               obs/eval 隔离 + train/val/test 划分
+  report.py             Table 3 指标 + 方法示意图
+  eval.py               Table 1 年轮检测评测
+  volume.py             体积一致性验证（Sec 4.2）
+  __main__.py           统一 CLI 入口
+
+
+
+
+
 test_blocks.json        权威测试块列表（38 块）
 ```
 

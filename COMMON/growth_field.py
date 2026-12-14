@@ -17,22 +17,6 @@ def wrap(a):
     return (a + math.pi) % (2 * math.pi) - math.pi
 
 
-def blur(x, sigma=5.0):
-    """可分离高斯模糊（4D 张量 B×C×H×W，边界用零填充）。
-
-    用途：对参考相位做复域平滑（平滑 re/im 再取 angle），抑制 Gabor 相位噪声。
-    作用：返回同形状模糊结果；核半径随 sigma 自动取 6*sigma 的奇数尺寸。
-    论文联系：论文未规定该平滑；这是实现层的相位去噪，参数 jsmooth 属工程选择。
-    """
-    k = int(6 * sigma) | 1
-    r = torch.arange(k, device=x.device, dtype=torch.float32) - k // 2
-    g1 = torch.exp(-0.5 * (r / sigma) ** 2)
-    g1 = g1 / g1.sum()
-    x = F.conv2d(x, g1.view(1, 1, 1, -1), padding=(0, k // 2))
-    x = F.conv2d(x, g1.view(1, 1, -1, 1), padding=(k // 2, 0))
-    return x
-
-
 def polish(J_phi, s_grid, ring_w, valid, d0, iters=500, lr=0.03,
            device="cuda:0", log_every=50, tag="run"):
     """直接优化径向位移场 d(x)，与论文的逐像素优化方式一致。

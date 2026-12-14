@@ -35,7 +35,7 @@ class InferencePipeline:
         BoardEstimator(self.board_params).estimate(inst)
         return inst
 
-    def infer(self, inst, data_dir=".", out_dir="c_out"):
+    def infer(self, inst, data_dir=".", out_dir="results/infer"):
         PhasePolisher(self.polish_params,
                       self.device).polish(inst)
         inst.save_polished(polished_npz_path(out_dir, inst.name))
@@ -45,7 +45,7 @@ class InferencePipeline:
         inst.save_color(color_npz_path(out_dir, inst.name))
         return inst
 
-    def run(self, name, photo_path=None, init_path=None, out_dir="c_out",
+    def run(self, name, photo_path=None, init_path=None, out_dir="results/infer",
             data_dir=".", detect=True):
         os.makedirs(out_dir, exist_ok=True)
         if detect:

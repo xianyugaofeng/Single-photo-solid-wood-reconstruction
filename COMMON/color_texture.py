@@ -1,5 +1,4 @@
 """Sec 3.6 Stage 2 / Eq.6-7：逐环 RGB 颜色图 c_k(q_r) 与纯模型渲染。"""
-import math
 import os
 import numpy as np
 import torch

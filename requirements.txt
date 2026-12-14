@@ -4,7 +4,6 @@
 numpy>=2.0
 scipy>=1.10
 Pillow>=10.0
-opencv-python>=4.8
 torch>=2.0
 
 # 可选：measure_table3.py 的 VGG / DISTS 感知指标

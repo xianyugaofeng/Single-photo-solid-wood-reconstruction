@@ -11,14 +11,14 @@ for _k in ("OPENBLAS_NUM_THREADS", "GOTO_NUM_THREADS",
 
 from COMMON.params import GaborParams, ImageParams, WalkParams  # noqa: E402
 from COMMON.pipeline import InferencePipeline  # noqa: E402
-from data_utils.paths import infer_name, init_npz_path  # noqa: E402
+from data_utils.paths import INIT_DIR, infer_name, init_npz_path  # noqa: E402
 
 
 def main():
     ap = argparse.ArgumentParser(description="Nindel 2023 ring detection")
     ap.add_argument("--img", required=True, help="RGB face photo")
     ap.add_argument("--name", default=None, help="<BLOCK><FACE>, default inferred")
-    ap.add_argument("--out", default="init_fields")
+    ap.add_argument("--out", default=INIT_DIR)
     ap.add_argument("--p", type=int, default=80)
     ap.add_argument("--q", type=int, default=80)
     ap.add_argument("--device", default="auto")

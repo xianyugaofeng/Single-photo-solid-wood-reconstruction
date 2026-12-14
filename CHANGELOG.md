@@ -7,6 +7,120 @@
 
 ---
 
+## [2026-12-14 四次] 单命令组统一 argv 接口，eval 纳入 tools
+
+### 变更
+
+- `tools/volume.py`、`oblique/cli.py`、`oblique/hints.py` 的 `main()` 改为
+  `main(argv=None)`，用 `ap.parse_args(argv)` 直接解析；`tools/__main__.py` 删除
+  三处临时 `sys.argv` 交换，六个 group 统一走 `GROUPS[name](a.rest)` 分发。
+- `eval_table1.py` → `tools/eval.py`（同样 `main(argv=None)`），新增 `tools eval`
+  group。`run.py eval` 改为直接调用 `tools.eval.main(a.rest)`，去掉 subprocess
+  与 `import subprocess`；`tools.report.aggregate_f1` 的引用改为 `from . import eval`。
+- 根目录入口 5 -> 4（只剩 1/2/3_*.py、run.py）；eval_table1.py 为迁移非删除，
+  Python 文件数保持 35。
+- README / RUN / TRAINING_MANIFEST / results README 的 eval 入口统一为
+  `python -m tools eval`。
+
+### 校验
+
+- compileall、12 模块导入、6 个 group `-h` + `run.py eval -h` 全通过。
+- `eval_face` 与 HEAD 版在合成标注上逐字段一致；Table-3 F1 现算仍得 1.0。未跑实验。
+
+---
+
+## [2026-12-14 三次] 七个根脚本重组为 tools/ 包
+
+### 变更
+
+- 删除 7 个根入口脚本，实现全部保留并归位：
+  - `split_obs_eval.py` + `gen_splits.py` → `tools/data.py`（子命令 `isolate` / `splits`）；
+  - `measure_table3.py` + `render_figs.py` → `tools/report.py`（子命令 `table3` / `figs`）；
+  - `volume_validate.py` → `tools/volume.py`；
+  - `cube_volume_align.py` → `oblique/cli.py`（直接 `python -m tools oblique`）；
+  - `color_hints.py` → `oblique/hints.py`（直接 `python -m tools hints`）。
+- 新增 `tools/__main__.py` 统一 CLI：`python -m tools <group> [subcommand] [args]`，
+  group = data / report / volume / oblique / hints。
+- 把 `bilinear` 与 `assert_allowed_paths` 从 volume 脚本抽到 `data_utils/fields.py`，
+  oblique 与 tools.volume 共用同一份实现，消除 oblique → 顶层脚本的反向依赖。
+- 根目录只留 5 个入口：1/2/3_*.py、run.py、eval_table1.py。
+  Python 文件数 36 -> 35。
+
+### 校验
+
+- 全仓 compileall、16 模块导入、7 个 tools 子命令 + 5 个根入口 `-h` 全通过。
+- 共享的 `bilinear` 与 HEAD 版本逐位一致；`place` / `valid_block` / `has_oblique`
+  在合成目录上与旧实现输出一致。未跑实验。
+
+---
+
+## [2026-12-14 二次] 审计修复：Table-3 F1 现算、删死代码与依赖
+
+### 修复（真 bug）
+
+- `measure_table3.aggregate_f1` 改为调用 `eval_table1.eval_face`，从最终曲线 +
+  `<NAME>_ann.png` 现算 F1（论文 sens@1pt + pre@comp）。此前读的 `ann_sens/ann_prec`
+  自 `score_ann_table1` 删除后已无生产者，导致 Table-3 的 F1 列永远是缺失。
+  新增 `--ann-dir` / `--tol`；`DataInstance.save_init` 删掉这两个死字段。
+  合成标注单测：F1=1.0，`available=True`。
+- `measure_table3` 写 `--out` / `--csv` 前创建父目录（自定义嵌套路径此前会崩）。
+- `oblique/hints.py` 用 `with open(...)` 关闭文件句柄。
+
+### 移除（冗余，文件数 38 -> 36）
+
+- `COMMON/contours.py`（无人调用，且是仓库唯一 `cv2` 用户）→ 同时从
+  `requirements.txt` 移除 `opencv-python`。
+- `data_utils/constants.py` 常量折入 `data_utils/paths.py`。
+- 死函数：`COMMON/growth_field.blur`、`volume_validate.elek_forward_alpha_to_C`、
+  `data_utils.curves.load_curves`。
+
+校验：全仓 compileall、22 模块导入、12 入口 `-h` 全通过；未跑任何实验。
+
+---
+
+## [2026-12-14] 斜切面代码整理为 oblique/ 包，统一 results/ 输出
+
+本次为结构整理，**不改变任何数值语义**；斜切面几何/采样/对比函数与重构前逐位一致
+（已用合成输入对比 HEAD 版本：LUT、validate_luts、cube_to_texture、quantize、
+sample_texture、build_cube_vol、sample_cut、area_resize、to_photo_orient、
+diff_summary 全部逐位相等）。未运行任何实验。
+
+### 新增
+
+- `oblique/` 包，按依赖方向分层：
+  - `config.py`：全部冻结常量与 `plane_spec()`，单一真源；
+  - `luts.py`：作者硬编码切面/面 LUT 的复刻与校验；
+  - `volume.py`：反演结果 -> `cube_vol[z,x,y]` -> 虚拟切面采样；
+  - `compare.py`：真实 cut 照片读取、差异统计、确定性 npz/png 落盘；
+  - `discover.py`：数据集资产枚举与结果定位；
+  - `verify.py`：索引往返 / 轴序 / depth-0 闭环自检；
+  - `metrics.py`：DISTS / VGG-SWD2 / VGG-style（惰性 import torch）；
+  - `hints.py`：观测面颜色提示（eval-only）；
+  - `cli.py`：命令行编排入口。
+- `results/README.md`：产物子目录契约。
+- `data_utils/paths.py` 集中定义 `results/` 各子目录常量。
+
+### 变更
+
+- `cube_volume_align.py`、`color_hints.py` 改为薄 CLI 封装（实现迁入 `oblique/`），
+  原命令行参数与行为不变。
+- `measure_table3.py` 改为薄 CLI：感知指标实现迁入 `oblique/metrics.py`，
+  表格组装与 CLI 保留在根脚本。
+- 所有入口脚本的输出默认值指向 `results/` 对应子目录：
+  `init/`、`infer/`、`eval/`、`oblique/`、`figs/`、`data/`。
+- 历史结果目录 `_diag/`、`h18_recon/`、`remote_regression/`、`volume_verify*/`
+  用 `git mv` 迁入 `results/` 下。
+
+### 移除
+
+- `measure_table3.py --mode oblique`（只返回 PENDING 字符串的死分支）。
+- `render_figs.py --extra-outdir`（结果目录已统一，重复镜像多余）。
+- 死的单调用指标包装 `vgg_swd2` / `dists_metric` / `vgg_style_loss` / `vgg_features`。
+- 未使用导入：`math`（board_orientation、color_texture）、`os`/`sys`/`PAPER_H`/`PAPER_W`
+  （ring_detection）、`io`（旧 cube_volume_align）。
+
+---
+
 ## [2026-11-29] 重构为 COMMON 类架构，准备远程部署
 
 本次变更为结构性重构：把论文三阶段拆分为可复用类，统一入口与 npz 契约，
@@ -24,11 +138,10 @@
   - `growth_field.py`：`PhasePolisher`，Sec. 3.6 Stage 1 相位抛光。
   - `color_texture.py`：`ColorReconstructor`，Sec. 3.6 Stage 2 逐环颜色图（Eq. 6–7）。
   - `pipeline.py`：`InferencePipeline`，三阶段编排。
-  - `contours.py`：基于 OpenCV 的轮廓切分与绘制（仅后处理/可视化，不参与检测决策）。
 - 编号入口：`1_detect_rings.py`、`2_estimate_board.py`、`3_infer_growth_field.py`。
 - `run.py`：统一 CLI，支持 `detect`、`board`、`infer`、`all`、`eval`。
 - `unpack_curves()`：`pack_curves()` 的逆操作，统一定义在 `ring_detection.py`。
-- `requirements.txt`：numpy、scipy、Pillow、opencv-python、torch。
+- `requirements.txt`：numpy、scipy、Pillow、torch。
 - `README.md`：项目总览、流程步骤与输出契约。
 
 ### 变更

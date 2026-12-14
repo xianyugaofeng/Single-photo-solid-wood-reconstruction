@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""eval_table1.py -- 按 Nindel 2023 (§4.3 / Table 1) 的口径评测年轮检测。
+"""按 Nindel 2023 (§4.3 / Table 1) 的口径评测年轮检测（入口 tools/eval.py）。
 
 论文原文口径（paper.txt §4.3, Table 1 caption）
 -------------------------------------------------
@@ -41,7 +41,7 @@ Mokume 数据集的 *_ann.png 不是"单点"，而是【像素级整数年份标
 
 用法
 ----
-  python eval_table1.py --data-dir <含 *_ann.png 的目录> \
+  python -m tools eval --data-dir <含 *_ann.png 的目录> \
       --init-dir <含 *_init.npz 的目录> --faces D F [--tol 3] [--space work]
 """
 import argparse
@@ -52,7 +52,7 @@ import numpy as np
 from PIL import Image
 from scipy import ndimage as ndi
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from COMMON.ring_detection import mask_from_curves, unpack_curves
 
 
@@ -219,7 +219,7 @@ def eval_face(npz_path, ann_path, tol=3.0, space="work"):
     return r
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", required=True, help="含 <face>_col.png / <face>_ann.png")
     ap.add_argument("--init-dir", required=True, help="含 <face>_init.npz")
@@ -230,7 +230,7 @@ def main():
     ap.add_argument("--space", choices=["work", "ann"], default="work",
                     help="work=检测工作分辨率下评测(与论文同量纲, 默认)；ann=标注 256 空间")
     ap.add_argument("--detail", action="store_true", help="打印每环距离")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
 
     print(f"# Table 1 口径评测 (tol={a.tol}px, space={a.space})\n")
     hdr = ("| face | GT rings | 检出弧 | 检出连通块 | "

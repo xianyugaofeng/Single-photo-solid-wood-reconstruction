@@ -9,7 +9,6 @@
 """
 import argparse
 import os
-import subprocess
 import sys
 
 # 逐 patch 数峰的多进程与 BLAS 线程分离，避免远端多核机器超订。
@@ -18,7 +17,8 @@ for _k in ("OPENBLAS_NUM_THREADS", "GOTO_NUM_THREADS",
     os.environ.setdefault(_k, "1")
 
 from COMMON.pipeline import InferencePipeline  # noqa: E402
-from data_utils.paths import infer_name, init_npz_path  # noqa: E402
+from data_utils.paths import INIT_DIR, INFER_DIR, infer_name, init_npz_path  # noqa: E402
+from tools import eval as eval_mod  # noqa: E402
 
 
 def _pipeline(a):
@@ -66,9 +66,7 @@ def cmd_all(a):
 
 
 def cmd_eval(a):
-    script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                          "eval_table1.py")
-    return subprocess.run([sys.executable, script, *a.rest]).returncode
+    return eval_mod.main(a.rest)
 
 
 def build_parser():
@@ -82,7 +80,7 @@ def build_parser():
     p.add_argument("--img", required=True)
     p.add_argument("--name", default=None)
     p.add_argument("--init", default=None)
-    p.add_argument("--out", default="init_fields")
+    p.add_argument("--out", default=INIT_DIR)
     p.set_defaults(func=cmd_detect)
 
     p = sp.add_parser("board", parents=[common], help="Sec 3.4/3.5")
@@ -95,14 +93,14 @@ def build_parser():
     p.add_argument("--init", required=True)
     p.add_argument("--name", default=None)
     p.add_argument("--data", default=".")
-    p.add_argument("--out", default="c_out")
+    p.add_argument("--out", default=INFER_DIR)
     p.set_defaults(func=cmd_infer)
 
     p = sp.add_parser("all", parents=[common], help="完整三阶段")
     p.add_argument("--img", required=True)
     p.add_argument("--name", default=None)
     p.add_argument("--data", default=".")
-    p.add_argument("--out", default="c_out")
+    p.add_argument("--out", default=INFER_DIR)
     p.set_defaults(func=cmd_all)
 
     p = sp.add_parser("eval", help="Table 1 evaluation")

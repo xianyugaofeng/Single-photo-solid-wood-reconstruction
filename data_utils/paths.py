@@ -1,9 +1,28 @@
-"""项目内数据路径解析。
+"""项目内数据路径解析 + results/ 输出布局（单一真源）。
 
-集中处理“面照片在哪、init/color/polished npz 叫什么”，避免 phase_c、
-board_place_paper、run.py 各自硬编码目录布局。
+所有运行时产物统一写入 results/ 子目录：
+  results/init    阶段 1/2 的 <NAME>_init.npz
+  results/infer   阶段 3 的 polished/color npz + recon/colormap png
+  results/eval    Table 1/3 指标、体积报告
+  results/oblique 斜切面评测产物
+  results/figs    方法示意图
+  results/data    obs/eval 数据隔离产物
 """
 import os
+
+# 论文固定分辨率与边界常量（原 constants.py）
+PAPER_W = 750
+PAPER_H = 735
+BORDER = 8
+FACE_LETTERS = "ABCDEF"
+
+RESULTS = "results"
+INIT_DIR = os.path.join(RESULTS, "init")
+INFER_DIR = os.path.join(RESULTS, "infer")
+EVAL_DIR = os.path.join(RESULTS, "eval")
+OBLIQUE_DIR = os.path.join(RESULTS, "oblique")
+FIGS_DIR = os.path.join(RESULTS, "figs")
+DATA_DIR = os.path.join(RESULTS, "data")
 
 
 def project_root():

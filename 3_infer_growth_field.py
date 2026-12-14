@@ -12,13 +12,13 @@ from COMMON.color_texture import ColorReconstructor  # noqa: E402
 from COMMON.data_instance import DataInstance  # noqa: E402
 from COMMON.growth_field import PhasePolisher  # noqa: E402
 from COMMON.params import ColorParams, PolishParams  # noqa: E402
-from data_utils.paths import color_npz_path, polished_npz_path  # noqa: E402
+from data_utils.paths import INFER_DIR, color_npz_path, polished_npz_path  # noqa: E402
 
 
 def main():
     ap = argparse.ArgumentParser(description="Nindel 2023 growth field + color")
     ap.add_argument("--init", required=True, help="<NAME>_init.npz")
-    ap.add_argument("--out", default="c_out")
+    ap.add_argument("--out", default=INFER_DIR)
     ap.add_argument("--data", default=".", help="directory containing RGB photo")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--iters", type=int, default=500)

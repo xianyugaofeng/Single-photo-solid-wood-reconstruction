@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""volume_validate.py -- 单照片 -> 单个 3D solid texture -> 体积/外观验证
+"""单照片 -> 单个 3D solid texture -> 体积/外观验证（入口 tools/volume.py）
                       (Nindel et al. 2023, Sec 3.4 / 3.5 / 3.6 / 4.2)
 
 WHAT THIS SCRIPT IS
@@ -72,7 +72,7 @@ DENDRO_ALLOWED_ROOT=/abs/path。main() 开头由 assert_allowed_paths() 守卫
 所有 CLI 路径与 cwd。
 
 Usage:
-  python volume_validate.py --name H01C --init init_fields --color eval_out \
+  python volume_validate.py --name H01C --init results/init --color results/infer \
       --out verify
 """
 import argparse
@@ -116,16 +116,6 @@ ELEK_G    = 0.4     # 论文 Sec 5.3 定为 0.4 的散射各向异性（固定�
 # 木材的建模近似（未按木材实际 η/g 重标定），属已披露假设，不是本仓库的偏差。
 
 
-def elek_forward_alpha_to_C(alpha):
-    """Elek Eqn.4 正向：反照率 α∈[0,1] -> 表面 diffuse reflectance C∈[Cs,1]。
-
-    仅供校验 / 逆向自洽检查；Sec 4.2 实际使用其逆 C->α（见 surface_to_volume_albedo）。
-    """
-    a = np.asarray(alpha, dtype=np.float64)
-    terms = sum(AK * np.power(a, BK) for AK, BK in zip(ELEK_AK, ELEK_BK))
-    return ELEK_CS + (1.0 - ELEK_CS) * terms
-
-
 def surface_to_volume_albedo(R):
     """表面反射率 R -> 体积单次散射反照率 α（Elek [ESZ17] Eqn.4 的**逆映射 C->α**）。
 
@@ -152,51 +142,8 @@ def surface_to_volume_albedo(R):
     alpha = np.where(R >= 1.0, 1.0, alpha)
     return np.clip(alpha, 0.0, 1.0)
 
-# ---- path policy -----------------------------------------------------------
-# 默认不限制目录。若部署环境需要把读写限制在某个根目录下，设置环境变量
-# DENDRO_ALLOWED_ROOT=/abs/path 即可（未设置时完全放开，便于任意服务器运行）。
-ALLOWED_ROOT = os.environ.get("DENDRO_ALLOWED_ROOT", "").strip() or None
-
-
-def assert_allowed_paths(items):
-    """可选路径守卫：仅当 DENDRO_ALLOWED_ROOT 设置时限制在该根目录内。"""
-    if not ALLOWED_ROOT:
-        return
-    root = os.path.abspath(os.path.expanduser(ALLOWED_ROOT))
-    for label, p in items:
-        if not p:
-            continue
-        raw = os.path.abspath(os.path.expanduser(str(p)))
-        if raw != root and not raw.startswith(root + os.sep):
-            raise RuntimeError(
-                f"[path policy] {label}={raw} 超出允许根目录 {root}"
-                f"（由环境变量 DENDRO_ALLOWED_ROOT 指定）")
-
-
-# ----------------------------------------------------------------- utilities
-def _to_u8(a):
-    """float [0,1] -> uint8."""
-    a = np.asarray(a, dtype=np.float64)
-    a = np.nan_to_num(a, nan=0.0, posinf=1.0, neginf=0.0)
-    return np.clip(a * 255.0 + 0.5, 0, 255).astype(np.uint8)
-
-
-def bilinear(img, xs, ys):
-    """Bilinear sample img(H,W) at float (xs, ys). Pure numpy (no matmul)."""
-    H, W = img.shape
-    x0 = np.floor(xs).astype(np.int64)
-    y0 = np.floor(ys).astype(np.int64)
-    fx = xs - x0
-    fy = ys - y0
-    x0c = np.clip(x0, 0, W - 1)
-    x1c = np.clip(x0 + 1, 0, W - 1)
-    y0c = np.clip(y0, 0, H - 1)
-    y1c = np.clip(y0 + 1, 0, H - 1)
-    return (img[y0c, x0c] * (1 - fx) * (1 - fy)
-            + img[y0c, x1c] * fx * (1 - fy)
-            + img[y1c, x0c] * (1 - fx) * fy
-            + img[y1c, x1c] * fx * fy)
-
+# 共享低层原语（从本模块移出到 data_utils.fields，逐位数值不变）
+from data_utils.fields import ALLOWED_ROOT, assert_allowed_paths, bilinear  # noqa: E402
 
 def lut_lookup(c_lut, q, k):
     """c_k(q_r) query -- reused from phase_c (same code as the fitting stage)."""
@@ -732,13 +679,13 @@ def board_report(vol):
 
 
 # main
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--name", default="H01C")
-    ap.add_argument("--init", default="init_fields")
-    ap.add_argument("--color", default="eval_out")
-    ap.add_argument("--out", default="eval_out/volume")
+    ap.add_argument("--init", default="results/init")
+    ap.add_argument("--color", default="results/infer")
+    ap.add_argument("--out", default="results/eval/volume")
     ap.add_argument("--deform", choices=["init", "polished"], default="polished",
                     help="polished = the fitted model")
     ap.add_argument("--mm-per-ring", type=float, default=2.0,
@@ -746,7 +693,7 @@ def main():
     ap.add_argument("--thickness-mm", type=float, default=VENEER_MM)
     ap.add_argument("--layers", type=int, default=64)
     ap.add_argument("--size", type=int, default=512)
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     assert_allowed_paths([("cwd", os.getcwd()), ("--init", a.init),
                           ("--color", a.color), ("--out", a.out)])
     init_npz = os.path.join(a.init, f"{a.name}_init.npz")

@@ -4,15 +4,13 @@
 （在 I_phi=+pi/2 播种，沿局部方向场向两侧行走）。
 """
 import math
-import os
-import sys
 import time
 import numpy as np
 from scipy import ndimage as ndi
 from scipy.signal import find_peaks
 import multiprocessing as _mp
 
-from data_utils.constants import BORDER, PAPER_H, PAPER_W
+from data_utils.paths import BORDER
 from data_utils.preprocess import pixel_anchors
 from .params import GaborParams, ImageParams, WalkParams
 

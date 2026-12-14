@@ -53,8 +53,7 @@ class DataInstance:
             "curve_xy", "curve_off",
             "cos_t", "sin_t", "across", "tangent",
             "pith", "pith_x", "pith_y", "x_translation",
-            "ring_width", "d_init", "sec34_version", "ann_sens", "ann_prec",
-            "phase_def", "H", "W",
+            "ring_width", "d_init", "sec34_version", "phase_def", "H", "W",
         ]
         return self._write(path, keys)
 

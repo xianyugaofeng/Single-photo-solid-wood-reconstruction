@@ -5,8 +5,6 @@
 """
 import numpy as np
 
-from .npz_io import load_npz
-
 SEAM_MIN_GAP = 4.0
 SEAM_MAX_GAP = 40.0
 SEAM_INTERP_STEP = 0.5
@@ -62,14 +60,3 @@ def preprocess_for_detection(curves, shape, cos_t=None, sin_t=None):
         if len(ci) >= 2:
             out.append(ci)
     return out
-
-
-def load_curves(path):
-    """从 init npz 读取曲线列表 (curve_xy/curve_off) 与原始 npz 对象。"""
-    npz = load_npz(path)
-    if "curve_xy" not in npz.files:
-        return [], npz
-    xy = npz["curve_xy"].astype(np.float64)
-    off = npz["curve_off"].astype(int)
-    return [xy[off[i]:off[i + 1]] for i in range(len(off) - 1)
-            if off[i + 1] > off[i]], npz

@@ -37,19 +37,33 @@
 │   ├── growth_field.py       # PhasePolisher：相位抛光（3.6 Stage 1）
 │   ├── color_texture.py      # ColorReconstructor：逐环颜色图（3.6 Stage 2）
 │   ├── pipeline.py           # InferencePipeline：三阶段编排
-│   └── contours.py           # OpenCV 轮廓后处理 / 绘制
+├── oblique/                  # 斜切面评测子系统（见 README）
+│   ├── config.py             # 冻结常量与 spec（单一真源）
+│   ├── luts.py               # 作者硬编码 LUT 复刻 + 校验
+│   ├── volume.py             # 反演结果 -> cube_vol -> 虚拟切面采样
+│   ├── compare.py            # 真实 cut 照片 + 差异统计 + 确定性产物
+│   ├── discover.py           # 数据集资产枚举
+│   ├── verify.py             # 索引 / 轴序 / depth-0 自检
+│   ├── metrics.py            # DISTS / VGG-SWD2 / VGG-style
+│   ├── hints.py              # 观测面颜色提示（eval-only）
+│   └── cli.py                # 命令行编排
+├── results/                  # 全部运行产物（见 results/README.md）
 ├── data_utils/               # 图像、npz、路径、曲线、常量等底层工具
 ├── 1_detect_rings.py         # 检测 + 板材定位 -> <NAME>_init.npz
 ├── 2_estimate_board.py       # 仅重做板材定位
 ├── 3_infer_growth_field.py   # 抛光 + 颜色 -> polished/color npz
 ├── run.py                    # 统一 CLI：detect | board | infer | all | eval
-├── eval_table1.py            # Table 1 年轮检测评测
-├── render_figs.py            # 相位图与检测环叠加图
-├── volume_validate.py        # 体积一致性验证
-├── measure_table3.py         # Table 3 感知指标（DISTS / VGG-SWD2）
-├── cube_volume_align.py      # 立方体 / CT 对齐工具
-├── split_obs_eval.py         # 拟合照片与评测资产隔离
-├── gen_splits.py             # 训练/验证/测试块划分
+├── tools/                    # 后处理工具包：python -m tools <group>
+│   ├── data.py               # obs/eval 隔离 + train/val/test 划分
+│   ├── report.py             # Table 3 指标 + 方法示意图
+│   ├── eval.py               # Table 1 年轮检测评测
+│   ├── volume.py             # 体积一致性验证（Sec 4.2）
+│   └── __main__.py           # 统一 CLI 入口
+
+
+
+
+
 ├── test_blocks.json          # 权威测试块列表（38 块）
 ├── requirements.txt
 ├── README.md                 # 项目总览
@@ -87,12 +101,12 @@ pip install -r requirements.txt
 ```
 
 每个木块只用一张面照片进行反演（默认 A 面）。标注、斜切面与 CT 资产**只用于评测**，
-不得进入拟合目录。`split_obs_eval.py` 负责建立隔离目录：
+不得进入拟合目录。`python -m tools data isolate` 负责建立隔离目录：
 
 ```bash
-python split_obs_eval.py --src <数据集根目录> --dst obs_eval --copy-eval
-# obs_eval/obs/<BLOCK>/[A-F]_col.png   -> 拟合输入
-# obs_eval/eval/<BLOCK>/...            -> 评测资产
+python -m tools data isolate --src <数据集根目录> --dst results/data/obs_eval --copy-eval
+# results/data/obs_eval/obs/<BLOCK>/[A-F]_col.png   -> 拟合输入
+# results/data/obs_eval/eval/<BLOCK>/...            -> 评测资产
 ```
 
 所有图像在检测前统一用 LANCZOS 缩放到论文工作分辨率（`750 × 735`，长边 750）。
@@ -104,39 +118,39 @@ python split_obs_eval.py --src <数据集根目录> --dst obs_eval --copy-eval
 ```bash
 # 一张面跑完整流程
 python run.py all \
-    --img obs_eval/obs/H18/A_col.png \
-    --data obs_eval/obs \
-    --out eval_out \
+    --img results/data/obs_eval/obs/H18/A_col.png \
+    --data results/data/obs_eval/obs \
+    --out results/infer \
     --device auto
 
 # 或分阶段运行
-python 1_detect_rings.py --img obs_eval/obs/H18/A_col.png --out init_fields --device auto
-python 3_infer_growth_field.py --init init_fields/H18A_init.npz \
-       --data obs_eval/obs --out eval_out --device auto
+python 1_detect_rings.py --img results/data/obs_eval/obs/H18/A_col.png --out results/init --device auto
+python 3_infer_growth_field.py --init results/init/H18A_init.npz \
+       --data results/data/obs_eval/obs --out results/infer --device auto
 
 # 仅重做板材定位（默认就地写回）
-python 2_estimate_board.py --init init_fields/H18A_init.npz
+python 2_estimate_board.py --init results/init/H18A_init.npz
 
 # Table 1 评测（data-dir 是包含 <FACE>_ann.png 的目录；
 # --init-prefix 用于拼出 "<BLOCK><FACE>_init.npz"）
-python run.py eval --data-dir obs_eval/eval/H18 --init-dir init_fields \
+python run.py eval --data-dir results/data/obs_eval/eval/H18 --init-dir results/init \
        --init-prefix H18 --faces A
 
 # 出图
-python render_figs.py --npz init_fields/H18A_init.npz \
-       --col obs_eval/obs/H18/A_col.png --outdir figs
+python -m tools report figs --npz results/init/H18A_init.npz \
+       --col results/data/obs_eval/obs/H18/A_col.png --outdir results/figs
 ```
 
 输出：
 
 ```text
-init_fields/<NAME>_init.npz
-eval_out/<NAME>_polished.npz
-eval_out/<NAME>_color.npz
-eval_out/<NAME>_recon.png
-eval_out/<NAME>_colormap.png
-figs/<NAME>_gabor_phase.png
-figs/<NAME>_detected_rings.png
+results/init/<NAME>_init.npz
+results/infer/<NAME>_polished.npz
+results/infer/<NAME>_color.npz
+results/infer/<NAME>_recon.png
+results/infer/<NAME>_colormap.png
+results/figs/<NAME>_gabor_phase.png
+results/figs/<NAME>_detected_rings.png
 ```
 
 ---
@@ -197,7 +211,7 @@ figs/<NAME>_detected_rings.png
 
 ### Table 1：年轮检测（Sec. 4.3）
 
-`eval_table1.py` 从每个 init npz 读取最终曲线，用 `mask_from_curves` 栅格化，并与人工标注
+`python -m tools eval` 从每个 init npz 读取最终曲线，用 `mask_from_curves` 栅格化，并与人工标注
 在工作分辨率下按 3 px 容差比较：
 
 - 灵敏度：`sens@1pt`（论文口径）、`sens@8pts`、`sens@all`、`sens@pix`；
@@ -205,18 +219,18 @@ figs/<NAME>_detected_rings.png
 - 可选 `--space ann` 在标注空间评测。
 
 ```bash
-python run.py eval --data-dir obs_eval/eval/H18 --init-dir init_fields \
+python run.py eval --data-dir results/data/obs_eval/eval/H18 --init-dir results/init \
        --init-prefix H18 --faces A
 ```
 
 ### Table 3：感知指标
 
-`measure_table3.py` 计算 DISTS、VGG-SWD2 与 VGG 风格指标，并可用 `--csv` 导出完整 Table 3 行。
+`python -m tools report table3` 计算 DISTS、VGG-SWD2 与 VGG 风格指标，并可用 `--csv` 导出完整 Table 3 行。
 离线评测时用 `--vgg-weights` 指定本地权重。
 
 ### 体积一致性
 
-`volume_validate.py` 检查重建体积与拟合曲面模型是否一致；`cube_volume_align.py` 提供
+`python -m tools volume` 检查重建体积与拟合曲面模型是否一致；`python -m tools oblique` 提供
 立方体与 CT 的对齐工具。
 
 ---
@@ -229,7 +243,7 @@ python run.py eval --data-dir obs_eval/eval/H18 --init-dir init_fields \
 - 代码中没有硬编码绝对路径。如需限制读写根目录，可设置
   `DENDRO_ALLOWED_ROOT=/abs/path`；未设置时不限制。
 - 测试块列表以 `test_blocks.json` 为准。拟合过程不得读取 `cut*`、`vol_ct*` 或 `*_ann`
-  资产；`split_obs_eval.py` 在目录层面保证隔离。
+  资产；`python -m tools data isolate` 在目录层面保证隔离。
 - 在相同输入图像与代码版本下，结果可复现；优化阶段使用固定迭代次数与学习率。
 
 ---

@@ -1,5 +1,4 @@
 """Sec 3.4/3.5：树心、环阶梯、平移与初始形变场 d_init。"""
-import math
 import numpy as np
 
 from data_utils.curves import (preprocess_for_detection,

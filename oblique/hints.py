@@ -1,16 +1,8 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""color_hints.py -- frozen shared color hints, observed faces ONLY.
-Protocol: hints come from the six observed faces (A-F) of a block, shared by
-all methods; the target oblique cut is never read. Enforced by filename
-allowlist: only ^<BLOCK>[A-F]\\.png$ (plain photos) and their _arl ground
-truth are accepted; any other file with this block prefix -- including any
-future oblique-cut photo -- is refused with exit code 3.
+"""冻结的观测面颜色提示（斜切面评测协议）。
 
-Hint definition (frozen v1): per-face earlywood ~= p85 brightness (bright),
-latewood ~= p15 (dark); plus block-global medians. Methods map these onto
-their own colormaps; they MUST NOT recompute color from the target cut.
-Usage: python color_hints.py --block H18 --data ./data --out ./color_hints
+提示只来自一个木块的六个观测面 A-F；目标斜切面从不读取。文件名白名单
+拒绝任何其它同前缀图像（包括未来可能出现的斜切面照片），退出码 3。
+命令行入口仍为仓库根的 color_hints.py。
 """
 import argparse
 import json
@@ -27,12 +19,12 @@ except ImportError:
 import numpy as np
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--block", required=True)
     ap.add_argument("--data", default="./data")
-    ap.add_argument("--out", default="./color_hints")
-    a = ap.parse_args()
+    ap.add_argument("--out", default="results/eval/color_hints")
+    a = ap.parse_args(argv)
     # Two accepted naming schemes for the SAME thing (Mokume cube dir vs ImagePairs):
     #   <BLOCK><F>.png            e.g. H18A.png          (ImagePairs, processed)
     #   <F>_col.png               e.g. A_col.png         (Mokume cube dir)
@@ -75,7 +67,8 @@ def main():
            "global": {"early": float(np.median(es)), "late": float(np.median(ls))}}
     os.makedirs(a.out, exist_ok=True)
     p = os.path.join(a.out, f"{a.block}_hints.json")
-    json.dump(out, open(p, "w"), indent=1)
+    with open(p, "w", encoding="utf-8") as fh:
+        json.dump(out, fh, indent=1)
     print(f"wrote {p}: global early={out['global']['early']:.3f} "
           f"late={out['global']['late']:.3f}")
 
